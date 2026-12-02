@@ -125,7 +125,7 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_RASTER_THREADS=N` | auto | Worker threads for the software rasteriser, on Windows and POSIX. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_BILINEAR=1` | off | CPU rasteriser blends the four nearest texels instead of taking the nearest. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_ANISO=8\|16` | off | Anisotropic filtering on the CPU rasteriser; implies `RECOMP_TEX_BILINEAR`. Slower. | `nv2a_pb_exec.c` |
-| `RECOMP_STRIP_ALT_WINDING` | off | Odd triangles of a strip keep the strip's winding, as on hardware. | `nv2a_pb_exec.c` |
+| `RECOMP_STRIP_ALT_WINDING=0` | on | Stops odd triangles of a strip keeping the strip's winding (hardware behaviour, which the D3D11 back end's culling relies on). | `nv2a_pb_exec.c` |
 | `RECOMP_PB_CONST_FAST=0` | on | Sends every `SET_TRANSFORM_CONSTANT` word through the general dispatcher. | `nv2a_pb_exec.c` |
 | `RECOMP_RASTER_TEST` | off | Bring-up aid: draws a magenta triangle after every clear, to prove the rasteriser and presenter work. | `nv2a_pb_exec.c` |
 | `RECOMP_FFP_TRACE` | off | Matrix and first vertices of the first fixed-function batches. | `nv2a_pb_exec.c` |
@@ -158,7 +158,7 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_GPU=d3d11` | off | Draws the NV2A pushbuffers on the host GPU (D3D11 back end) instead of the CPU rasteriser, presenting into the `RECOMP_FB_WINDOW` window. The game calls `nv2a_d3d11_install()`. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_SCALE=1..8` | 1 | Internal resolution multiplier for the D3D11 back end. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_FILTER=point\|aniso` | the title's | Overrides texture filtering in the D3D11 back end. | `nv2a_d3d11.c` |
-| `RECOMP_GPU_CULL=1` | off | Honours the title's face culling in the D3D11 back end (the CPU path never culls; strips also need `RECOMP_STRIP_ALT_WINDING=1`). | `nv2a_d3d11.c` |
+| `RECOMP_GPU_CULL=0` | on | Ignores the title's face culling in the D3D11 back end (the CPU path never culls). Cel-shaded titles such as JSRF need culling: their outline shells cover the models without it. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_READBACK=1` | off | Copies each presented frame back to guest memory. On by itself when `RECOMP_FB_DUMP` or `RECOMP_FB_DUMP_FLIPS` is set, so dumps keep working. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_DEBUG=1` | off | Creates the D3D11 device with the debug layer (needs the Graphics Tools optional feature). | `nv2a_d3d11.c` |
 | `RECOMP_PRESENT_VSYNC=1` (D3D11 back end) | off | The back end presents without waiting for vblank unless this is `1`: the executor's flip hold already paces the title. | `nv2a_d3d11.c` |

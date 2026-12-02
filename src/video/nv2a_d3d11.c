@@ -27,9 +27,8 @@
  *   RECOMP_GPU=d3d11        use this back end (nv2a_d3d11_install)
  *   RECOMP_GPU_SCALE=<n>    internal resolution multiplier, 1-8 (default 1)
  *   RECOMP_GPU_FILTER=point|aniso   override the title's texture filters
- *   RECOMP_GPU_CULL=1       honour the title's face culling (needs
- *                           RECOMP_STRIP_ALT_WINDING=1 for strips; the CPU
- *                           path never culls, so off by default)
+ *   RECOMP_GPU_CULL=0       ignore the title's face culling (the CPU path
+ *                           never culls; on by default here)
  *   RECOMP_GPU_READBACK=1   copy every presented frame back to guest memory
  *                           (on by itself when RECOMP_FB_DUMP[_FLIPS] is set,
  *                           so frame dumps keep working)
@@ -1290,19 +1289,23 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         dd.FrontFace.StencilFunc = dd.BackFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
     }
 
-    /* Culling, when asked for (RECOMP_GPU_CULL). D3D judges winding on the
-     * render target, whose rows run down like the surface's; NV2A's GL enums
-     * mean window coordinates with y up, so GL's CCW front (0x0901) is
-     * clockwise here -- D3D's back face with FrontCounterClockwise set, and
-     * the culled face swaps with it.
-     * ponytail: that y-up reading of NV2A winding is xemu's, not checked
-     * against a title here; hence opt-in. */
+    /* Culling (RECOMP_GPU_CULL=0 turns it off). D3D judges winding on the
+     * render target, whose rows run down like the surface's, and NV2A's GL
+     * front-face enums read the same way: GL's CCW front (0x0901) is
+     * counter-clockwise on screen, D3D's front face with
+     * FrontCounterClockwise set. s_rs[1] culls CCW, s_rs[2] CW.
+     * Checked against JSRF: its cel outlines are inflated copies of the
+     * skaters that only their back faces may show; culled the other way
+     * (xemu's y-up reading) the world vanishes, and not culled at all the
+     * shell's front faces cover every skater in its dark outline colour.
+     * Needs strips emitted with their hardware winding (nv2a_pb_exec.c
+     * strip_alt_winding, on by default). */
     if (s_cull && rs->cull_enable) {
         int ccw_front = rs->front_face != 0x0900;          /* GL_CW 0x0900 */
         int cull_front = rs->cull_face == 0x0404;          /* GL_FRONT */
         if (rs->cull_face == 0x0408)                       /* FRONT_AND_BACK */
             return;
-        cull = ((cull_front ^ ccw_front) ? 1 : 2);
+        cull = cull_front == ccw_front ? 1 : 2;
     }
 
     set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
@@ -1625,7 +1628,7 @@ int nv2a_d3d11_install(void)
     }
     if ((e = getenv("RECOMP_GPU_FILTER")) != NULL)
         s_filter_override = (e[0] == 'p' || e[0] == 'P') ? 1 : (e[0] == 'a' || e[0] == 'A') ? 2 : 0;
-    s_cull = (e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] && e[0] != '0';
+    s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
     nv2a_backend_register_with_present_sync(&s_backend, be_present_sync);
