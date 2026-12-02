@@ -20,14 +20,20 @@
  * so a back end only ever sees surface pixels. Blend, depth, alpha, cull and
  * stencil state arrive in Nv2aRenderState.
  *
- * ponytail: register-combiner state and texture stages 1-3 are not passed on:
- * a back end sees stage 0 and the diffuse colour. Extend Nv2aBatch when that
- * matters rather than adding callbacks.
+ * Batches from the vertex-program and fixed-function paths also carry what
+ * the register combiners need -- all four texture stages, the combiner state,
+ * both vertex colours, every stage's coordinates and the fog factor -- so a
+ * GPU back end can reproduce the CPU rasteriser's per-pixel result (see
+ * xf_rows in nv2a_pb_exec.c). Screen-space batches leave `combiner` NULL and
+ * mean "stage 0 texel * diffuse", as the CPU path draws them. Extend Nv2aBatch
+ * when more matters rather than adding callbacks.
  */
 #ifndef NV2A_BACKEND_H
 #define NV2A_BACKEND_H
 
 #include <stdint.h>
+
+#include "nv2a_combiner.h"
 
 /* The colour surface being drawn into, in real (anti-aliased) pixels.
  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
@@ -38,6 +44,17 @@ typedef struct {
     uint32_t pitch;             /* bytes per row */
     uint32_t bytes_per_pixel;   /* 2 or 4 */
     uint32_t aa_sx, aa_sy;      /* 1 or 2 each */
+    /* Where the clip rectangle starts, real pixels: vertices are relative to
+     * pixel (0,0), not to the clip origin. A title can narrow the clip with
+     * an offset (Burnout 3 does), so the drawable area is
+     * [clip_x, clip_x+width) x [clip_y, clip_y+height). */
+    uint32_t clip_x, clip_y;
+    /* SET_SURFACE_FORMAT as sent: colour format in bits 0-3, zeta format in
+     * bits 4-7 (1 Z16, 2 Z24S8), type in bits 8-11 (2 swizzled, log2 width
+     * and height in bits 16-19 / 24-27). */
+    uint32_t format;
+    uint32_t swizzled;          /* type 2: pixels at Morton offsets */
+    uint32_t zeta_format;       /* 1 Z16 (raw z 0..65535), 2 Z24S8 (0..2^24-1) */
 } Nv2aSurface;
 
 /* A texture as the title programmed it. uv in Nv2aVertex are in texels. */
@@ -51,6 +68,15 @@ typedef struct {
      * a linear texture) and the raw SET_TEXTURE_FILTER word (MIN in bits
      * 16-23). A back end that ignores them samples level 0. */
     uint32_t levels, filter;
+    /* Coordinates in texels rather than normalised: linear (pitch) formats.
+     * Nv2aVertex.tex[] keeps the title's coordinates, so a back end that
+     * samples with normalised coordinates divides by width/height for these. */
+    uint32_t rect;
+    uint32_t palette;           /* guest address of the CLUT, P8 formats */
+    uint32_t border;            /* SET_TEXTURE_BORDER_COLOR (ARGB) */
+    uint32_t border_color;      /* FORMAT selects the border colour */
+    uint32_t cube;              /* six faces, each `face_stride` bytes apart */
+    uint32_t face_stride;
 } Nv2aTexture;
 
 typedef struct {
@@ -58,6 +84,14 @@ typedef struct {
     float    rhw;               /* 1/w, 1 for pre-transformed batches */
     uint32_t diffuse;           /* 0xAARRGGBB */
     float    u, v;              /* texels */
+    /* The full vertex outputs, set for batches whose `combiner` is non-NULL:
+     * both colours as r,g,b,a in [0,1]; each stage's coordinate as the title
+     * produced it (s,t,r,q -- not divided by q; normalised, or texels for a
+     * `rect` texture); and the fog factor (1 = no fog), already through the
+     * fog unit's equation. Interpolate them perspective-correct. */
+    float    d0[4], d1[4];
+    float    tex[4][4];
+    float    fog;
 } Nv2aVertex;
 
 /* Render state as the title set it, in NV2A's own (OpenGL) enum values:
@@ -87,6 +121,15 @@ typedef struct {
     uint32_t           count;
     const Nv2aTexture *texture;     /* NULL: untextured */
     const Nv2aRenderState *state;
+    /* NULL: draw texture * diffuse as above. Otherwise the register
+     * combiners decide every pixel: stage i samples stages[i] (NULL when the
+     * stage is unused or unusable -- it then reads as the CPU path's fallback)
+     * by its mode in combiner->stage_program, and nv2a_rc_eval's rules mix
+     * the results. Alpha test applies to the combiner output. */
+    const Nv2aCombiner *combiner;
+    const Nv2aTexture  *stages[4];
+    uint32_t fog_color;             /* 0xAARRGGBB (already swapped from NV2A's ABGR) */
+    uint32_t clip_plane_mode;       /* SET_SHADER_CLIP_PLANE_MODE, CLIPPLANE stages */
 } Nv2aBatch;
 
 typedef struct {
@@ -116,6 +159,17 @@ void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
  * Handles every format the executor can sample (swizzled, linear, DXT).
  * Returns 0 if the format is not supported. */
 int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
+
+/* Bytes a texture occupies in guest memory: every mip level, and all six
+ * faces of a cube. What a back end hashes to see whether the title changed
+ * it. 0 for a format the executor cannot size. */
+uint32_t nv2a_backend_texture_bytes(const Nv2aTexture *tex);
+
+/* The surface a flip presents -- the one the last batch drew into, which by
+ * the flip is no longer the bound one on a double-buffered title. For a back
+ * end's flip() and present_sync, which are not told. Returns 0 when nothing
+ * has been drawn. */
+int nv2a_backend_presented(uint32_t *color_va, uint32_t *pitch);
 
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE (0x1D70) values land: the guest VA
  * of the semaphore the title reads GPU progress from (for XDK D3D, the

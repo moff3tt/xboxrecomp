@@ -131,6 +131,13 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_D3D_PRESENT` | off | Presents through a D3D11 swap chain. | `gpu_present.c` |
 | `RECOMP_PRESENT_VSYNC` | on | `0` turns vsync off. | `gpu_present.c`, `fb_present_sdl.c` |
 | `RECOMP_PRESENT_FILTER` | default | Sampler filter for the D3D11 present. | `gpu_present.c` |
+| `RECOMP_GPU=d3d11` | off | Draws the NV2A pushbuffers on the host GPU (D3D11 back end) instead of the CPU rasteriser, presenting into the `RECOMP_FB_WINDOW` window. The game calls `nv2a_d3d11_install()`. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_SCALE=1..8` | 1 | Internal resolution multiplier for the D3D11 back end. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_FILTER=point\|aniso` | the title's | Overrides texture filtering in the D3D11 back end. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_CULL=1` | off | Honours the title's face culling in the D3D11 back end (the CPU path never culls; strips also need `RECOMP_STRIP_ALT_WINDING=1`). | `nv2a_d3d11.c` |
+| `RECOMP_GPU_READBACK=1` | off | Copies each presented frame back to guest memory. On by itself when `RECOMP_FB_DUMP` or `RECOMP_FB_DUMP_FLIPS` is set, so dumps keep working. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_DEBUG=1` | off | Creates the D3D11 device with the debug layer (needs the Graphics Tools optional feature). | `nv2a_d3d11.c` |
+| `RECOMP_PRESENT_VSYNC=1` (D3D11 back end) | off | The back end presents without waiting for vblank unless this is `1`: the executor's flip hold already paces the title. | `nv2a_d3d11.c` |
 | `RECOMP_VIDEO_WIDESCREEN=1` | off | Advertises the widescreen EEPROM flag to the title. This does not resize the host window or renderer output. | `kernel_xbox.c` |
 | `RECOMP_VIDEO_480P=1` | off | Advertises the 480p EEPROM flag to the title. This does not change host presentation by itself. | `kernel_xbox.c` |
 | `RECOMP_FMV_HOST` | off | Plays a movie through the host player when the title asks to. A substitute for the title's own output. | `kernel_bridge.c` |
