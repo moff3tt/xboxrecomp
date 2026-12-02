@@ -345,6 +345,7 @@ static struct {
      * together are what a 3D scene needs and a 2D one never used. */
     uint32_t xf_mode;                   /* TRANSFORM_EXECUTION_MODE: 2 = program */
     uint32_t batches_program, verts_program, tris_behind;
+    uint32_t xf_unique;          /* distinct vertices transformed */
     /* Where program-path triangles go, so "nothing drew" has a reason. */
     uint32_t xf_degenerate, xf_offscreen, xf_drawn;
     uint64_t xf_depth_fail, xf_pixels;
@@ -2242,6 +2243,24 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
     o->fog = fog_factor(v->fog[0]);
 }
 
+/* The batch's transformed vertices already in back-end form, converted once
+ * each (alongside the transforms, on the pool) rather than once per triangle
+ * that uses them. s_xfb[k] is backend_from_xf(&s_xfb_base[k]). Clipped
+ * vertices are new ones and are converted where they are made. */
+static Nv2aVertex *s_xfb;
+static const Nv2aVshOutput *s_xfb_base;
+static uint32_t s_xfb_n;
+
+static void backend_put(const Nv2aVshOutput *v, Nv2aVertex *o)
+{
+    uintptr_t k = ((uintptr_t)v - (uintptr_t)s_xfb_base) / sizeof *v;
+
+    if (s_xfb_base && (uintptr_t)v >= (uintptr_t)s_xfb_base && k < s_xfb_n)
+        *o = s_xfb[k];
+    else
+        backend_from_xf(v, o);
+}
+
 static void backend_texture(const Texture *t, Nv2aTexture *o)
 {
     o->offset = t->offset;
@@ -2888,15 +2907,24 @@ static struct {
     const XfTri *tris;
     int ntris;
     XfCount cnt[NV_RASTER_MAX_THREADS];
+    /* What a woken worker runs: rows_job for triangles, or another stage's
+     * job (vertex transforms) with `active` threads taking part. */
+    void (*job)(int k, int n);
+    int active;
 } s_pool;
+
+static void rows_job(int k, int n)
+{
+    memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
+    xf_rows_owned(s_pool.tris, s_pool.ntris, k, n, &s_pool.cnt[k]);
+}
 
 static DWORD WINAPI raster_worker(LPVOID arg)
 {
     int k = (int)(intptr_t)arg;
     for (;;) {
         WaitForSingleObject(s_pool.start[k], INFINITE);
-        memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
-        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &s_pool.cnt[k]);
+        s_pool.job(k, s_pool.active);
         if (InterlockedDecrement(&s_pool.pending) == 0)
             SetEvent(s_pool.done);
     }
@@ -2940,6 +2968,8 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
     }
     s_pool.tris = T;
     s_pool.ntris = ntris;
+    s_pool.job = rows_job;
+    s_pool.active = n;
     s_pool.pending = n - 1;
     for (k = 0; k < n - 1; k++)
         SetEvent(s_pool.start[k]);
@@ -2977,7 +3007,15 @@ static struct {
     const XfTri *tris;
     int ntris;
     XfCount cnt[NV_RASTER_MAX_THREADS];
+    void (*job)(int k, int n);   /* see the Windows pool */
+    int active;
 } s_pool;
+
+static void rows_job(int k, int n)
+{
+    memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
+    xf_rows_owned(s_pool.tris, s_pool.ntris, k, n, &s_pool.cnt[k]);
+}
 
 static void *raster_worker(void *arg)
 {
@@ -2990,8 +3028,8 @@ static void *raster_worker(void *arg)
         seen = s_pool.generation;
         pthread_mutex_unlock(&s_pool.lock);
 
-        memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
-        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &s_pool.cnt[k]);
+        if (k < s_pool.active - 1)          /* the caller is the last one */
+            s_pool.job(k, s_pool.active);
 
         pthread_mutex_lock(&s_pool.lock);
         if (--s_pool.pending == 0)
@@ -3051,6 +3089,8 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
     pthread_mutex_lock(&s_pool.lock);
     s_pool.tris = T;
     s_pool.ntris = ntris;
+    s_pool.job = rows_job;
+    s_pool.active = n;
     s_pool.pending = n - 1;
     s_pool.generation++;
     pthread_cond_broadcast(&s_pool.start);
@@ -3082,6 +3122,43 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
 #endif
 
 int nv2a_raster_pool_size(void) { return raster_pool_size(); }
+
+/* Run job(k, m) for k = 0..m-1 on the pool, the caller taking k = m - 1, and
+ * return when all are done. m is clamped to the pool; m <= 1 runs inline. */
+static void pool_run(void (*job)(int k, int n), int m)
+{
+    int n = raster_pool_size(), k;
+
+    if (m > n)
+        m = n;
+    if (m <= 1) {
+        job(0, 1);
+        return;
+    }
+#if defined(_WIN32)
+    s_pool.job = job;
+    s_pool.active = m;
+    s_pool.pending = m - 1;
+    for (k = 0; k < m - 1; k++)
+        SetEvent(s_pool.start[k]);
+    job(m - 1, m);
+    WaitForSingleObject(s_pool.done, INFINITE);
+#else
+    pthread_mutex_lock(&s_pool.lock);
+    s_pool.job = job;
+    s_pool.active = m;
+    s_pool.pending = n - 1;          /* every worker wakes; idle ones skip */
+    s_pool.generation++;
+    pthread_cond_broadcast(&s_pool.start);
+    pthread_mutex_unlock(&s_pool.lock);
+    job(m - 1, m);
+    pthread_mutex_lock(&s_pool.lock);
+    while (s_pool.pending != 0)
+        pthread_cond_wait(&s_pool.done, &s_pool.lock);
+    pthread_mutex_unlock(&s_pool.lock);
+    (void)k;
+#endif
+}
 
 /* Triangles waiting for the end of their batch.
  *
@@ -3170,9 +3247,9 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     if (backend_draws()) {                     /* a back end rasterises */
         Nv2aVertex *o = backend_slot();
         if (o) {
-            backend_from_xf(va, &o[0]);
-            backend_from_xf(vb, &o[1]);
-            backend_from_xf(vc, &o[2]);
+            backend_put(va, &o[0]);
+            backend_put(vb, &o[1]);
+            backend_put(vc, &o[2]);
             s_bcount += 3;
         }
         return;
@@ -3327,18 +3404,26 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
     }
     planes = near_z ? 2 : 1;
     in[0] = a; in[1] = b; in[2] = c;
+    /* The distances first, from the inputs (the same arithmetic as
+     * xf_clip_dist on the (x*w, y*w, z*w, w) copy); the copies are made only
+     * for a triangle that needs clipping, which most do not. */
     for (i = 0; i < 3; i++) {
-        p0[i] = *in[i];
-        for (j = 0; j < 3; j++)
-            p0[i].pos[j] = in[i]->pos[j] * in[i]->pos[3];
+        float w = in[i]->pos[3];
         for (pl = 0; pl < planes; pl++) {
-            float d = xf_clip_dist(&p0[i], pl);
+            float d = pl == 0 ? w - NV_CLIP_W
+                              : in[i]->pos[2] * w - s_xf_o[2] * w;
             if (d != d || d - d != 0.0f)
                 return;                       /* not finite: no position at all */
             if (d < 0.0f)
                 inside = 0;
         }
     }
+    if (!inside)
+        for (i = 0; i < 3; i++) {
+            p0[i] = *in[i];
+            for (j = 0; j < 3; j++)
+                p0[i].pos[j] = in[i]->pos[j] * in[i]->pos[3];
+        }
     if (inside) {
         raster_xf_triangle(a, b, c);
         return;
@@ -3375,13 +3460,10 @@ static int batch_uses_program(void)
     return (s_gpu.xf_mode & 3) == 2 && !no_vsh;
 }
 
-static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+static void program_inputs(uint32_t index, float in[NV2A_VSH_INPUTS][4])
 {
-    float in[NV2A_VSH_INPUTS][4];
     uint32_t a;
 
-    if (!batch_uses_program())
-        return ffp_vertex(index, out);
     for (a = 0; a < NV2A_VSH_INPUTS; a++) {
         /* An attribute with no array (size 0) reads its current value, the
          * one the SET_VERTEX_DATA* methods left -- as the hardware does --
@@ -3395,8 +3477,10 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
         else
             fetch_attr(&s_gpu.attr[a], index, in[a]);   /* absent: 0,0,0,1 */
     }
-    if (!nv2a_vsh_run((const float (*)[4])in, out))
-        return 0;
+}
+
+static void program_output_fixup(Nv2aVshOutput *out)
+{
     /* oPos.w == 0 comes from a program that never divided by w: x, y and z
      * are already surface units. The hardware draws such a vertex (xemu
      * clamps w away from zero, in front of the eye), but raster_xf_clipped
@@ -3411,6 +3495,47 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
      * (anti-aliasing). */
     out->pos[0] *= s_gpu.aa_sx;
     out->pos[1] *= s_gpu.aa_sy;
+}
+
+static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+{
+    float in[NV2A_VSH_INPUTS][4];
+
+    if (!batch_uses_program())
+        return ffp_vertex(index, out);
+    program_inputs(index, in);
+    if (!nv2a_vsh_run((const float (*)[4])in, out))
+        return 0;
+    program_output_fixup(out);
+    return 1;
+}
+
+/* Vertices idx[0..n) into out[0..n), a block at a time when the program
+ * allows (nv2a_vsh_run_block). */
+static int transform_vertices(const uint32_t *idx, uint32_t n,
+                              Nv2aVshOutput *out)
+{
+    uint32_t i;
+
+    if (batch_uses_program() && nv2a_vsh_block_ok()) {
+        float in[NV2A_VSH_BLOCK][NV2A_VSH_INPUTS][4];
+
+        for (i = 0; i < n; i += NV2A_VSH_BLOCK) {
+            int m = (int)(n - i < NV2A_VSH_BLOCK ? n - i : NV2A_VSH_BLOCK), l;
+
+            for (l = 0; l < m; l++)
+                program_inputs(idx[i + l], in[l]);
+            if (!nv2a_vsh_run_block(m, (const float (*)[NV2A_VSH_INPUTS][4])in,
+                                    &out[i]))
+                return 0;
+            for (l = 0; l < m; l++)
+                program_output_fixup(&out[i + l]);
+        }
+        return 1;
+    }
+    for (i = 0; i < n; i++)
+        if (!transform_vertex(idx[i], &out[i]))
+            return 0;
     return 1;
 }
 
@@ -3423,15 +3548,192 @@ static void xf_set_viewport(void)
     s_xf_o[2] = of[2];
 }
 
+/* Vertex transforms for one batch.
+ *
+ * The executor spent most of its time in the vertex program interpreter
+ * (JSRF's title and attract demo: 56% of the thread, which the title then
+ * waits on in its fence spin). Two things cut it:
+ *  - an indexed batch names most vertices several times, and a vertex's
+ *    result depends only on its index (attributes, constants and state are
+ *    fixed for the batch), so each distinct index is transformed once -- the
+ *    hardware's post-transform cache does the same;
+ *  - the distinct vertices are independent, so a big batch splits across
+ *    the raster pool.
+ * Neither applies when the program writes c[] (_CXT_WRITE_EN): then every
+ * index runs, in order, on this thread. RECOMP_XF_DEDUP=0 and
+ * RECOMP_XF_THREADS=1 turn each off. */
+#define XF_HASH_SIZE (NV_MAX_INDICES * 2)      /* power of two, load <= 1/2 */
+typedef struct { uint32_t key, val; } XfSlot;   /* key = index + 1; 0 empty */
+#define XF_MT_MIN_VERTS 128                     /* per thread woken */
+static Nv2aVshOutput *s_xfu;                    /* per distinct index */
+static uint32_t *s_xfu_idx;                     /* distinct index list */
+static uint32_t *s_xf_remap;                    /* batch position -> distinct */
+/* Sized to the batch (a power of two >= 2n) and cleared per batch, so an
+ * ordinary batch's table is a few KB and stays in L1. */
+static XfSlot *s_xf_hash;
+/* Where vertex i of the batch is: into s_xf, or into s_xfu when deduped. */
+static const Nv2aVshOutput **s_xfp;
+static uint32_t s_xfu_n;
+static volatile int s_xf_failed;
+static int s_xf_convert;          /* also fill s_xfb (a back end draws) */
+
+/* Back-end form of out[j0..j1), into s_xfb at the same positions. */
+static void xf_convert(const Nv2aVshOutput *out, uint32_t j0, uint32_t j1)
+{
+    if (!s_xfb)
+        return;
+    for (; j0 < j1; j0++)
+        backend_from_xf(&out[j0], &s_xfb[j0]);
+}
+
+static void xf_job(int k, int m)
+{
+    uint32_t per = (s_xfu_n + (uint32_t)m - 1) / (uint32_t)m;
+
+    per = (per + NV2A_VSH_BLOCK - 1) & ~(uint32_t)(NV2A_VSH_BLOCK - 1);
+    uint32_t j = (uint32_t)k * per, end = j + per;
+
+    if (end > s_xfu_n)
+        end = s_xfu_n;
+    if (j < end && !transform_vertices(&s_xfu_idx[j], end - j, &s_xfu[j]))
+        s_xf_failed = 1;
+    else if (j < end && s_xf_convert)
+        xf_convert(s_xfu, j, end);
+}
+
+static int xf_flag(const char *name, int dflt)
+{
+    const char *e = getenv(name);
+    return e ? atoi(e) : dflt;
+}
+
+/* Fills s_xf[0..n) for the batch; 0 if a vertex could not be transformed. */
+static int transform_batch(uint32_t n)
+{
+    static int dedup = -1, threads = -1;
+    uint32_t i;
+    int serial;
+
+    if (dedup < 0) {
+        dedup = xf_flag("RECOMP_XF_DEDUP", 1);
+        threads = xf_flag("RECOMP_XF_THREADS", 0);  /* 0: the raster pool */
+    }
+    s_xfb_base = NULL;
+    s_xf_convert = backend_draws() && (s_xfb || (s_xfb = (Nv2aVertex *)
+                       malloc(NV_MAX_INDICES * sizeof *s_xfb)) != NULL);
+    serial = batch_uses_program() && nv2a_vsh_writes_constants();
+    if (dedup && !serial && !s_xf_hash) {
+        s_xfu = (Nv2aVshOutput *)malloc(NV_MAX_INDICES * sizeof *s_xfu);
+        s_xfu_idx = (uint32_t *)malloc(NV_MAX_INDICES * 4);
+        s_xf_remap = (uint32_t *)malloc(NV_MAX_INDICES * 4);
+        s_xf_hash = (XfSlot *)malloc(XF_HASH_SIZE * sizeof *s_xf_hash);
+        if (!s_xfu || !s_xfu_idx || !s_xf_remap || !s_xf_hash) {
+            free(s_xfu); free(s_xfu_idx); free(s_xf_remap); free(s_xf_hash);
+            s_xfu = NULL; s_xfu_idx = s_xf_remap = NULL; s_xf_hash = NULL;
+            dedup = 0;                       /* no memory: do without */
+        }
+    }
+    if (serial || !dedup) {
+        for (i = 0; i < n; i++)
+            s_xfp[i] = &s_xf[i];
+        if (!transform_vertices(s_gpu.idx, n, s_xf))
+            return 0;
+        if (s_xf_convert) {
+            xf_convert(s_xf, 0, n);
+            s_xfb_base = s_xf;
+            s_xfb_n = n;
+        }
+        return 1;
+    }
+
+    /* Distinct indices, in first-use order. DRAW_ARRAYS runs are consecutive
+     * and need no table. */
+    s_xfu_n = 0;
+    if (n && s_gpu.idx[n - 1] - s_gpu.idx[0] == n - 1) {
+        for (i = 0; i < n && s_gpu.idx[i] == s_gpu.idx[0] + i; i++)
+            ;
+    } else {
+        i = 0;
+    }
+    if (i == n) {
+        for (i = 0; i < n; i++) {
+            s_xfu_idx[i] = s_gpu.idx[i];
+            s_xf_remap[i] = i;
+        }
+        s_xfu_n = n;
+    } else {
+        uint32_t size = 64, mask;
+
+        while (size < 2 * n)
+            size <<= 1;
+        mask = size - 1;
+        memset(s_xf_hash, 0, size * sizeof *s_xf_hash);
+        for (i = 0; i < n; i++) {
+            uint32_t key = s_gpu.idx[i] + 1;
+            uint32_t h = (key * 2654435761u) >> 7 & mask;
+
+            while (s_xf_hash[h].key && s_xf_hash[h].key != key)
+                h = (h + 1) & mask;
+            if (!s_xf_hash[h].key) {
+                s_xf_hash[h].key = key;
+                s_xf_hash[h].val = s_xfu_n;
+                s_xfu_idx[s_xfu_n++] = key - 1;
+            }
+            s_xf_remap[i] = s_xf_hash[h].val;
+        }
+    }
+    s_gpu.xf_unique += s_xfu_n;
+
+    /* The first vertex here, alone: it settles every lazy initialisation on
+     * the way (environment switches, the decoded program) before any worker
+     * runs the same code. */
+    if (!s_xfu_n || !transform_vertex(s_xfu_idx[0], &s_xfu[0]))
+        return 0;
+    {
+        int m = threads ? threads : raster_pool_size();
+        int want = (int)((s_xfu_n - 1) / XF_MT_MIN_VERTS);
+
+        if (m > want)
+            m = want;
+        s_xf_failed = 0;
+        if (m > 1) {
+            /* Shift by one: xf_job works on [1, s_xfu_n). */
+            s_xfu_idx++; s_xfu++; s_xfu_n--;
+            if (s_xf_convert) s_xfb++;
+            pool_run(xf_job, m);
+            if (s_xf_convert) s_xfb--;
+            s_xfu_idx--; s_xfu--; s_xfu_n++;
+            if (s_xf_failed)
+                return 0;
+            if (s_xf_convert)
+                xf_convert(s_xfu, 0, 1);
+        } else {
+            if (!transform_vertices(&s_xfu_idx[1], s_xfu_n - 1, &s_xfu[1]))
+                return 0;
+            if (s_xf_convert)
+                xf_convert(s_xfu, 0, s_xfu_n);
+        }
+        if (s_xf_convert) {
+            s_xfb_base = s_xfu;
+            s_xfb_n = s_xfu_n;
+        }
+    }
+    for (i = 0; i < n; i++)
+        s_xfp[i] = &s_xfu[s_xf_remap[i]];
+    return 1;
+}
+
 static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
 
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
-    for (i = 0; i < n; i++)
-        if (!transform_vertex(s_gpu.idx[i], &s_xf[i]))
-            return;                                    /* no program loaded */
+    if (!s_xfp && !(s_xfp = (const Nv2aVshOutput **)calloc(NV_MAX_INDICES,
+                                                           sizeof *s_xfp)))
+        return;
+    if (!transform_batch(n))
+        return;                                        /* no program loaded */
     xf_set_viewport();
     {
         const VertexAttr *tc = texcoord_attr();
@@ -3466,8 +3768,8 @@ static void raster_batch_program(void)
                 fetch_attr(&s_gpu.attr[0], s_gpu.idx[i], in);
                 fprintf(stderr, "  [FFP]   v%u (%g %g %g %g) -> (%g %g %g, w %g)\n",
                         s_gpu.idx[i], in[0], in[1], in[2], in[3],
-                        s_xf[i].pos[0], s_xf[i].pos[1], s_xf[i].pos[2],
-                        s_xf[i].pos[3]);
+                        s_xfp[i]->pos[0], s_xfp[i]->pos[1], s_xfp[i]->pos[2],
+                        s_xfp[i]->pos[3]);
             }
         }
     }
@@ -3513,8 +3815,8 @@ static void raster_batch_program(void)
             }
             for (i = 0; i < 3; i++)
                 fprintf(stderr, "[VTRACE]   out%u pos %g %g %g %g\n", i,
-                        s_xf[i].pos[0], s_xf[i].pos[1], s_xf[i].pos[2],
-                        s_xf[i].pos[3]);
+                        s_xfp[i]->pos[0], s_xfp[i]->pos[1], s_xfp[i]->pos[2],
+                        s_xfp[i]->pos[3]);
         }
     }
     for (i = 0; i < NV2A_VSH_INPUTS; i++) {
@@ -3533,31 +3835,31 @@ static void raster_batch_program(void)
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (i = 0; i + 2 < n; i += 3)
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+            raster_xf_clipped(s_xfp[i], s_xfp[i+1], s_xfp[i+2]);
         break;
     case NV_PRIM_TRIANGLE_STRIP:
         for (i = 0; i + 2 < n; i++) {
             if ((i & 1) && strip_alt_winding())
-                raster_xf_clipped(&s_xf[i+1], &s_xf[i], &s_xf[i+2]);
+                raster_xf_clipped(s_xfp[i+1], s_xfp[i], s_xfp[i+2]);
             else
-                raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+                raster_xf_clipped(s_xfp[i], s_xfp[i+1], s_xfp[i+2]);
         }
         break;
     case NV_PRIM_TRIANGLE_FAN:
     case NV_PRIM_POLYGON:
         for (i = 1; i + 1 < n; i++)
-            raster_xf_clipped(&s_xf[0], &s_xf[i], &s_xf[i+1]);
+            raster_xf_clipped(s_xfp[0], s_xfp[i], s_xfp[i+1]);
         break;
     case NV_PRIM_QUADS:
         for (i = 0; i + 3 < n; i += 4) {
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
-            raster_xf_clipped(&s_xf[i], &s_xf[i+2], &s_xf[i+3]);
+            raster_xf_clipped(s_xfp[i], s_xfp[i+1], s_xfp[i+2]);
+            raster_xf_clipped(s_xfp[i], s_xfp[i+2], s_xfp[i+3]);
         }
         break;
     case NV_PRIM_QUAD_STRIP:
         for (i = 0; i + 3 < n; i += 2) {
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+3]);
-            raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
+            raster_xf_clipped(s_xfp[i], s_xfp[i+1], s_xfp[i+3]);
+            raster_xf_clipped(s_xfp[i], s_xfp[i+3], s_xfp[i+2]);
         }
         break;
     default:
@@ -3565,6 +3867,7 @@ static void raster_batch_program(void)
     }
     /* The batch's triangles, all at once (see xf_queue_push). */
     xf_queue_flush();
+    s_xfb_base = NULL;                 /* the cache is this batch's only */
     if (backend_draws())
         backend_flush(!s_xf_no_tex, combiners_active());
 }
@@ -3755,11 +4058,11 @@ static void draw_primitive(void)
                     s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask,
                     s_gpu.tris_drawn - t0,
                     (unsigned long long)(s_gpu.pixels - p0));
-            if ((s_gpu.xf_mode & 3) == 2 && s_xf)
+            if ((s_gpu.xf_mode & 3) == 2 && s_xfp && s_xfp[2])
                 fprintf(stderr, "[FTRACE]     v0 %g %g %g %g  v1 %g %g  v2 %g %g%c",
-                        s_xf[0].pos[0], s_xf[0].pos[1], s_xf[0].pos[2],
-                        s_xf[0].pos[3], s_xf[1].pos[0], s_xf[1].pos[1],
-                        s_xf[2].pos[0], s_xf[2].pos[1], 10);
+                        s_xfp[0]->pos[0], s_xfp[0]->pos[1], s_xfp[0]->pos[2],
+                        s_xfp[0]->pos[3], s_xfp[1]->pos[0], s_xfp[1]->pos[1],
+                        s_xfp[2]->pos[0], s_xfp[2]->pos[1], 10);
             if (s_gpu.rc_seen) {
                 int st;
                 fprintf(stderr, "[FTRACE]     rc stages %u ctl %08X prog %05X fin %08X %08X",
@@ -3789,7 +4092,13 @@ static void draw_primitive(void)
         }
     }
 
-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
+    {
+    /* Read once: getenv walks the whole environment, and this runs per draw
+     * (5% of the executor in JSRF's attract demo). */
+    static int verbose = -1;
+    if (verbose < 0)
+        verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+    if (verbose) {
         static int shown;
         if (shown++ < 6) {
             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
@@ -3873,6 +4182,7 @@ static void draw_primitive(void)
                             s_gpu.idx[i], v[0], v[1], v[2], v[3]);
             }
         }
+    }
     }
 }
 
@@ -5018,6 +5328,7 @@ void nv2a_pb_exec_report(void)
     fprintf(stderr, "[GPU] vertex programs: %u batches, %u vertices;"
                     " %u triangles dropped behind the eye\n",
             s_gpu.batches_program, s_gpu.verts_program, s_gpu.tris_behind);
+    fprintf(stderr, "[GPU] distinct vertices transformed: %u\n", s_gpu.xf_unique);
     if (s_gpu.batches_ffp)
         fprintf(stderr, "[GPU] fixed-function transform: %u batches\n",
                 s_gpu.batches_ffp);

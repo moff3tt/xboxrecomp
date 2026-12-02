@@ -43,12 +43,24 @@ void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
 void nv2a_vsh_set_constant_load(uint32_t index);      /* _CONSTANT_LOAD     */
 void nv2a_vsh_constant_word(uint32_t word);           /* _CONSTANT(i)       */
 void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
+/* Is _CXT_WRITE_EN on? A program may then write c[], so its vertices must
+ * run one at a time, in order, each once. */
+int  nv2a_vsh_writes_constants(void);
 
 /* Run the program from the start slot on one vertex. Inputs are the ten
  * attribute values as floats. Returns 0 if there is no program to run (no
  * FINAL flag within program memory), which the caller treats as "cannot
  * transform this batch" rather than drawing garbage. */
 int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
+
+/* The same program on n <= NV2A_VSH_BLOCK vertices at once: in[l] are the
+ * inputs of vertex l, out[l] its result, identical to nv2a_vsh_run's. Only
+ * when nv2a_vsh_block_ok(): no RECOMP_VSH_* debugging mode that needs the
+ * one-vertex path (RECOMP_VSH_BLOCK=0 forces it), and no c[] writes. */
+#define NV2A_VSH_BLOCK 16
+int  nv2a_vsh_run_block(int n, const float (*in)[NV2A_VSH_INPUTS][4],
+                        Nv2aVshOutput *out);
+int  nv2a_vsh_block_ok(void);
 
 /* Direct access, for the self-test. */
 void nv2a_vsh_set_constant(uint32_t index, const float v[4]);

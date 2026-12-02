@@ -84,6 +84,7 @@ void nv2a_vsh_set_start_slot(uint32_t slot)
     }
 }
 void nv2a_vsh_set_cxt_write(uint32_t enable) { s_cxt_write = enable; }
+int  nv2a_vsh_writes_constants(void) { return s_cxt_write != 0; }
 
 void nv2a_vsh_set_constant_load(uint32_t index)
 {
@@ -583,6 +584,289 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
         }
     }
     return 0;
+}
+
+/* ---- the decoded program on a block of vertices ------------------------- *
+ *
+ * vsh_run_decoded still pays, per vertex and per instruction, for the operand
+ * muxes, the op switches and the 4-wide copies. Here one instruction runs on
+ * NV2A_VSH_BLOCK vertices at once, registers held per component across the
+ * block (R[reg][comp][lane]), so every switch is taken once per block and the
+ * lane loops are plain float arithmetic the compiler vectorises. Each lane
+ * does the same operations, in the same order, as vsh_run_decoded, so the
+ * outputs are the same bits (RECOMP_VSH_CHECK=1 compares them).
+ * Writes to c[] are not done here: callers run such programs one vertex at a
+ * time (nv2a_vsh_writes_constants). */
+#define BL NV2A_VSH_BLOCK
+typedef struct { float c[4][BL]; } bvec;
+
+static void blk_read(const DecSrc *d, const float (*in)[NV2A_VSH_INPUTS][4],
+                     const bvec *regs, const int *a0, int n, bvec *r)
+{
+    int k, l;
+
+    if (d->mux == DEC_TEMP) {
+        const bvec *s = &regs[d->idx];
+        for (k = 0; k < 4; k++)
+            memcpy(r->c[k], s->c[d->sw[k]], sizeof r->c[k]);
+    } else if (d->mux == DEC_INPUT) {
+        for (k = 0; k < 4; k++)
+            for (l = 0; l < n; l++)
+                r->c[k][l] = in[l][d->idx][d->sw[k]];
+    } else if (d->cptr) {
+        for (k = 0; k < 4; k++) {
+            float v = d->cptr[d->sw[k]];
+            for (l = 0; l < BL; l++)
+                r->c[k][l] = v;
+        }
+    } else {
+        for (l = 0; l < n; l++) {
+            int ci = (int)d->c + a0[l];
+            if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
+                ci = 0;
+            for (k = 0; k < 4; k++)
+                r->c[k][l] = s_const[ci][d->sw[k]];
+        }
+    }
+    if (d->neg)
+        for (k = 0; k < 4; k++)
+            for (l = 0; l < BL; l++)
+                r->c[k][l] = -r->c[k][l];
+}
+
+static void blk_write(bvec *dst, const bvec *src, uint32_t mask)
+{
+    if (mask & 8) memcpy(dst->c[0], src->c[0], sizeof dst->c[0]);
+    if (mask & 4) memcpy(dst->c[1], src->c[1], sizeof dst->c[1]);
+    if (mask & 2) memcpy(dst->c[2], src->c[2], sizeof dst->c[2]);
+    if (mask & 1) memcpy(dst->c[3], src->c[3], sizeof dst->c[3]);
+}
+
+static void blk_splat(bvec *r, const float *v)
+{
+    int k;
+    for (k = 0; k < 4; k++)
+        memcpy(r->c[k], v, sizeof r->c[k]);
+}
+
+static void blk_mac(uint32_t op, const bvec *a, const bvec *b, const bvec *c,
+                    int *a0, int n, bvec *r)
+{
+    float t[BL];
+    int k, l;
+
+    switch (op) {
+    case 2:
+        for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
+            r->c[k][l] = a->c[k][l] * b->c[k][l];
+        return;
+    case 3:
+        for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
+            r->c[k][l] = a->c[k][l] + c->c[k][l];
+        return;
+    case 4:
+        for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
+            r->c[k][l] = a->c[k][l] * b->c[k][l] + c->c[k][l];
+        return;
+    case 5:
+        for (l = 0; l < BL; l++)
+            t[l] = a->c[0][l]*b->c[0][l] + a->c[1][l]*b->c[1][l]
+                 + a->c[2][l]*b->c[2][l];
+        blk_splat(r, t);
+        return;
+    case 6:
+        for (l = 0; l < BL; l++)
+            t[l] = a->c[0][l]*b->c[0][l] + a->c[1][l]*b->c[1][l]
+                 + a->c[2][l]*b->c[2][l] + b->c[3][l];
+        blk_splat(r, t);
+        return;
+    case 7:
+        for (l = 0; l < BL; l++)
+            t[l] = a->c[0][l]*b->c[0][l] + a->c[1][l]*b->c[1][l]
+                 + a->c[2][l]*b->c[2][l] + a->c[3][l]*b->c[3][l];
+        blk_splat(r, t);
+        return;
+    case 8:
+        for (l = 0; l < BL; l++) {
+            r->c[0][l] = 1.0f;
+            r->c[1][l] = a->c[1][l] * b->c[1][l];
+            r->c[2][l] = a->c[2][l];
+            r->c[3][l] = b->c[3][l];
+        }
+        return;
+    case 9:
+        for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
+            r->c[k][l] = a->c[k][l] < b->c[k][l] ? a->c[k][l] : b->c[k][l];
+        return;
+    case 10:
+        for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
+            r->c[k][l] = a->c[k][l] >= b->c[k][l] ? a->c[k][l] : b->c[k][l];
+        return;
+    case 11:
+        for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
+            r->c[k][l] = a->c[k][l] < b->c[k][l] ? 1.0f : 0.0f;
+        return;
+    case 12:
+        for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
+            r->c[k][l] = a->c[k][l] >= b->c[k][l] ? 1.0f : 0.0f;
+        return;
+    case 13:
+        for (l = 0; l < n; l++)
+            a0[l] = (int)floorf(a->c[0][l] + 0.001f);
+        *r = *a;
+        return;
+    default:                                      /* mov, and unknown ops */
+        *r = *a;
+        return;
+    }
+}
+
+static void blk_ilu(uint32_t op, const bvec *c, int n, bvec *r)
+{
+    float t[BL];
+    int l, k;
+
+    switch (op) {
+    case 2:                                       /* rcp */
+        for (l = 0; l < BL; l++) {
+            float x = c->c[0][l];
+            t[l] = x == 0.0f ? INFINITY : 1.0f / x;
+        }
+        blk_splat(r, t);
+        return;
+    case 4:                                       /* rsq */
+        for (l = 0; l < BL; l++)
+            t[l] = 1.0f / sqrtf(fabsf(c->c[0][l]));
+        blk_splat(r, t);
+        return;
+    case 3: case 5: case 6: case 7:               /* rcc, exp, log, lit */
+        for (l = 0; l < n; l++) {
+            vec4 v, o;
+            for (k = 0; k < 4; k++) v.v[k] = c->c[k][l];
+            o = run_ilu(op, v);
+            for (k = 0; k < 4; k++) r->c[k][l] = o.v[k];
+        }
+        return;
+    default:                                      /* mov */
+        *r = *c;
+        return;
+    }
+}
+
+/* RECOMP_VSH_CHECK=1: every block is rerun one vertex at a time and any
+ * output that differs is reported. */
+static int blk_check(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *c = getenv("RECOMP_VSH_CHECK");
+        on = c && c[0] == '1';
+    }
+    return on;
+}
+
+static void blk_compare(int n, const float (*in)[NV2A_VSH_INPUTS][4],
+                        const Nv2aVshOutput *out)
+{
+    static volatile long checked, told;
+    int l;
+
+    for (l = 0; l < n; l++) {
+        Nv2aVshOutput ref;
+        vsh_run_decoded(in[l], &ref);
+        if (memcmp(&ref, &out[l], sizeof ref) != 0) {
+            if (told++ < 16)
+                fprintf(stderr, "[VSH-CHECK] block lane %d differs: pos %g %g"
+                        " %g %g vs %g %g %g %g\n", l, ref.pos[0], ref.pos[1],
+                        ref.pos[2], ref.pos[3], out[l].pos[0], out[l].pos[1],
+                        out[l].pos[2], out[l].pos[3]);
+        } else if ((++checked & 0xFFFFF) == 0) {
+            fprintf(stderr, "[VSH-CHECK] %ld block vertices identical\n",
+                    checked);
+        }
+    }
+}
+
+int nv2a_vsh_run_block(int n, const float (*in)[NV2A_VSH_INPUTS][4],
+                       Nv2aVshOutput *out)
+{
+    bvec regs[13];                                /* R0..R11, then oPos */
+    bvec outregs[13];
+    int a0[BL];
+    uint32_t i;
+    int l, k;
+
+    if (n <= 0 || n > BL)
+        return 0;
+    if (!s_dec_valid || s_dec_rev != s_program_revision)
+        dec_program();
+    memset(regs, 0, sizeof regs);
+    memset(outregs, 0, sizeof outregs);
+    memset(a0, 0, sizeof a0);
+    for (l = 0; l < BL; l++) {
+        outregs[3].c[3][l] = outregs[4].c[3][l] = 1.0f;
+        outregs[9].c[3][l] = outregs[10].c[3][l] = 1.0f;
+        outregs[11].c[3][l] = outregs[12].c[3][l] = 1.0f;
+    }
+
+    for (i = 0; i < s_dec_count; i++) {
+        const DecIns *d = &s_dec[i];
+        bvec a, b, c, mres, ires;
+
+        if (d->reads & 1) blk_read(&d->src[0], in, regs, a0, n, &a);
+        else memset(&a, 0, sizeof a);
+        if (d->reads & 2) blk_read(&d->src[1], in, regs, a0, n, &b);
+        else memset(&b, 0, sizeof b);
+        if (d->reads & 4) blk_read(&d->src[2], in, regs, a0, n, &c);
+        else memset(&c, 0, sizeof c);
+        if (d->mac)
+            blk_mac(d->mac, &a, &b, &c, a0, n, &mres);
+        else
+            memset(&mres, 0, sizeof mres);
+        if (d->ilu)
+            blk_ilu(d->ilu, &c, n, &ires);
+        else
+            memset(&ires, 0, sizeof ires);
+        if (d->mac_mask && d->mac_dst != DEC_NO_DST)
+            blk_write(&regs[d->mac_dst], &mres, d->mac_mask);
+        if (d->ilu_mask && d->ilu_dst != DEC_NO_DST)
+            blk_write(&regs[d->ilu_dst], &ires, d->ilu_mask);
+        if (d->omask && d->to_o) {
+            const bvec *src = d->from_ilu ? &ires : &mres;
+            if (d->oaddr == 0)
+                blk_write(&regs[12], src, d->omask);
+            else if (d->oaddr < 13)
+                blk_write(&outregs[d->oaddr], src, d->omask);
+        }
+        if (d->final) {
+            for (l = 0; l < n; l++) {
+                vec4 opos;
+                float o[13][4];
+                int r;
+                for (k = 0; k < 4; k++) opos.v[k] = regs[12].c[k][l];
+                for (r = 3; r < 13; r++)
+                    for (k = 0; k < 4; k++) o[r][k] = outregs[r].c[k][l];
+                vsh_finish(&out[l], &opos, o);
+            }
+            if (blk_check())
+                blk_compare(n, in, out);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int nv2a_vsh_block_ok(void)
+{
+    static int ok = -1;
+
+    if (ok < 0) {
+        const char *b = getenv("RECOMP_VSH_BLOCK");
+        const char *d = getenv("RECOMP_VSH_DECODED");
+        ok = !(b && b[0] == '0') && !(d && d[0] == '0')
+          && !getenv("RECOMP_VSH_DUMP");
+    }
+    return ok && !s_cxt_write;
 }
 
 static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
