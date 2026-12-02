@@ -12,6 +12,19 @@ enum { ZERO = 0, C0 = 1, V0 = 4, V1 = 5, T0 = 8, T1 = 9, R0 = 12, SUM = 14 };
 #define ALPHA 0x10
 #define INVERT 0x20        /* unsigned invert: 1 - x */
 #define EXPAND 0x40        /* 2x - 1 */
+/* The interpreter nv2a_rc_eval's decoded form replaced (nv2a_combiner.c). */
+void nv2a_rc_eval_reference(const Nv2aCombiner *rc, const float v0[4],
+                            const float v1[4], const float fog[4],
+                            const float t[4][4], float out[4]);
+
+static uint32_t s_rng = 0x12345678u;
+static uint32_t rnd(void)
+{
+    s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5;
+    return s_rng;
+}
+static float rndf(void) { return (float)(rnd() & 0xFFFF) / 32768.0f - 0.5f; }
+
 #define ICW(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
 int main(void)
@@ -56,6 +69,37 @@ int main(void)
     v0[0] = 1.0f; v0[1] = 0.5f; v0[2] = 0.5f;          /* (1,0,0) */
     nv2a_rc_eval(&rc, v0, v1, fog, t, out);            /* no final: r0 */
     CHECK(NEAR(out[0], 1.0f) && NEAR(out[1], 1.0f) && NEAR(out[2], 1.0f));
+
+    /* The decoded program against the interpreter, on random programs and
+     * inputs: every register word random, so every input mapping, output
+     * scale, mux, dot product and final-combiner flag is exercised. Values
+     * run a little outside [0,1] so the mappings' clamps matter. */
+    {
+        int prog, px, i, j;
+        for (prog = 0; prog < 2000; prog++) {
+            uint32_t *w = (uint32_t *)&rc;
+            for (i = 0; i < (int)(sizeof rc / 4); i++)
+                w[i] = rnd();
+            rc.control = (rc.control & ~0xFFu) | (rnd() % 10);
+            if (prog & 1) { rc.final0 = 0; rc.final1 = 0; }
+            for (px = 0; px < 8; px++) {
+                float ref[4];
+                for (i = 0; i < 4; i++) {
+                    v0[i] = rndf() + 0.5f; v1[i] = rndf() + 0.5f;
+                    fog[i] = rndf() + 0.5f;
+                    for (j = 0; j < 4; j++) t[j][i] = rndf() + 0.5f;
+                }
+                nv2a_rc_eval(&rc, v0, v1, fog, t, out);
+                nv2a_rc_eval_reference(&rc, v0, v1, fog, t, ref);
+                for (i = 0; i < 4; i++)
+                    if (!NEAR(out[i], ref[i])) {
+                        printf("FAIL program %d pixel %d channel %d: %f vs %f\n",
+                               prog, px, i, out[i], ref[i]);
+                        return 1;
+                    }
+            }
+        }
+    }
 
     puts("ok");
     return 0;
