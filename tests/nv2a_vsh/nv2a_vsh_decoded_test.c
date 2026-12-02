@@ -77,6 +77,33 @@ static int compare_once(const float in[NV2A_VSH_INPUTS][4], const char *what)
     return 0;
 }
 
+/* n vertices through nv2a_vsh_run_block against vsh_run_decoded, one by
+ * one: same return, same output bytes. */
+static int compare_block(int n, const char *what)
+{
+    static float bin[NV2A_VSH_BLOCK][NV2A_VSH_INPUTS][4];
+    Nv2aVshOutput bo[NV2A_VSH_BLOCK], ref;
+    int l, rb, fails = 0;
+
+    for (l = 0; l < n; l++)
+        random_inputs(bin[l]);
+    memset(bo, 0xA5, sizeof bo);
+    rb = nv2a_vsh_run_block(n, (const float (*)[NV2A_VSH_INPUTS][4])bin, bo);
+    for (l = 0; l < n && !fails; l++) {
+        int rr;
+        memset(&ref, 0xA5, sizeof ref);
+        rr = vsh_run_decoded(bin[l], &ref);
+        if (rr != rb || (rr && memcmp(&ref, &bo[l], sizeof ref) != 0)) {
+            printf("FAIL (%s, lane %d of %d): decoded %d pos %g %g %g %g,"
+                   " block %d pos %g %g %g %g\n", what, l, n, rr,
+                   ref.pos[0], ref.pos[1], ref.pos[2], ref.pos[3], rb,
+                   bo[l].pos[0], bo[l].pos[1], bo[l].pos[2], bo[l].pos[3]);
+            fails = 1;
+        }
+    }
+    return fails;
+}
+
 static double now_s(void)
 {
     struct timespec ts;
@@ -106,6 +133,9 @@ int main(void)
             random_inputs(in);
             fails += compare_once(in, "random program");
         }
+        /* The block runner: a full block and a partial one. */
+        fails += compare_block(NV2A_VSH_BLOCK, "block");
+        fails += compare_block(1 + (int)(rnd() % (NV2A_VSH_BLOCK - 1)), "partial block");
         /* One instruction replaced in place: the decoded copy must follow. */
         {
             uint32_t w[4];
@@ -177,6 +207,25 @@ int main(void)
         td = now_s() - t0;
         printf("24-instruction program: field() loop %.1f ns/vertex, decoded %.1f ns/vertex (%.2fx)\n",
                tf * 1e9 / n, td * 1e9 / n, tf / td);
+        {
+            static float bin[NV2A_VSH_BLOCK][NV2A_VSH_INPUTS][4];
+            Nv2aVshOutput bo[NV2A_VSH_BLOCK];
+            double tb;
+            int l;
+
+            for (l = 0; l < NV2A_VSH_BLOCK; l++)
+                memcpy(bin[l], in, sizeof in);
+            t0 = now_s();
+            for (i = 0; i < n; i += NV2A_VSH_BLOCK) {
+                bin[0][0][0] = (float)(i & 255);
+                nv2a_vsh_run_block(NV2A_VSH_BLOCK,
+                                   (const float (*)[NV2A_VSH_INPUTS][4])bin, bo);
+                sink += bo[0].pos[0];
+            }
+            tb = now_s() - t0;
+            printf("                        block of %d: %.1f ns/vertex (%.2fx decoded)\n",
+                   NV2A_VSH_BLOCK, tb * 1e9 / n, td / tb);
+        }
         (void)sink;
     }
     puts("ok");

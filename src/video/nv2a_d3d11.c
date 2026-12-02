@@ -55,7 +55,7 @@ int nv2a_d3d11_install(void) { return 0; }
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <d3dcompiler.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -286,6 +286,12 @@ static uint32_t                  s_draw_seq;
 static int                       s_filter_override; /* 0 title, 1 point, 2 aniso */
 static int                       s_cull;
 static int                       s_vsync;
+/* The swap chain was made with ALLOW_TEARING: Present(0) then never waits
+ * for the compositor. Without it a flip-model Present(0) blocks the executor
+ * -- the thread that is the emulated GPU -- until DWM hands a buffer back,
+ * up to a host refresh, on a clock unrelated to the guest's vblank (11% of
+ * the executor in JSRF's attract demo). */
+static UINT                      s_tear_flags;
 
 static IDXGISwapChain1          *s_chain;
 static ID3D11RenderTargetView   *s_back_rtv;
@@ -477,19 +483,28 @@ typedef struct {
 static Rt s_rts[MAX_RT];
 static Zb s_zbs[MAX_ZB];
 
+/* A change detector, not a checksum: four independent lanes so the
+ * multiplies overlap (one serial chain ran at ~1.5 bytes a cycle, and every
+ * texture a frame uses is hashed once per frame: 11% of the executor). */
 static uint64_t hash_bytes(const uint8_t *p, size_t n)
 {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n, h1 = 0xC2B2AE3D27D4EB4Full;
+    uint64_t h2 = 0x165667B19E3779F9ull, h3 = 0x27D4EB2F165667C5ull;
     size_t i;
-    for (i = 0; i + 8 <= n; i += 8) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
-        h = (h ^ w) * 0x100000001B3ull;
-        h ^= h >> 29;
+    for (i = 0; i + 32 <= n; i += 32) {
+        uint64_t w[4];
+        memcpy(w, p + i, 32);
+        h0 = (h0 ^ w[0]) * 0x100000001B3ull; h0 ^= h0 >> 29;
+        h1 = (h1 ^ w[1]) * 0x100000001B3ull; h1 ^= h1 >> 29;
+        h2 = (h2 ^ w[2]) * 0x100000001B3ull; h2 ^= h2 >> 29;
+        h3 = (h3 ^ w[3]) * 0x100000001B3ull; h3 ^= h3 >> 29;
     }
     for (; i < n; i++)
-        h = (h ^ p[i]) * 0x100000001B3ull;
-    return h;
+        h0 = (h0 ^ p[i]) * 0x100000001B3ull;
+    h0 ^= h1 * 0x9E3779B97F4A7C15ull;
+    h0 ^= h2 * 0xC2B2AE3D27D4EB4Full;
+    h0 ^= h3 * 0x165667B19E3779F9ull;
+    return h0 ^ (h0 >> 31);
 }
 
 /* A render target's guest memory is not written while the GPU owns it, so
@@ -1412,6 +1427,18 @@ static int ensure_chain(void)
         failed = 1;
         return 0;
     }
+    if (!s_vsync) {
+        IDXGIFactory5 *f5 = NULL;
+        BOOL tear = FALSE;
+        if (SUCCEEDED(IDXGIFactory2_QueryInterface(fac, &IID_IDXGIFactory5,
+                                                   (void **)&f5))) {
+            if (FAILED(IDXGIFactory5_CheckFeatureSupport(f5,
+                           DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof tear)))
+                tear = FALSE;
+            IDXGIFactory5_Release(f5);
+        }
+        s_tear_flags = tear ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    }
     client_size(&s_bw, &s_bh);
     memset(&d, 0, sizeof d);
     d.Width = s_bw;
@@ -1422,6 +1449,7 @@ static int ensure_chain(void)
     d.BufferCount = 2;
     d.Scaling = DXGI_SCALING_STRETCH;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    d.Flags = s_tear_flags;
     hr = IDXGIFactory2_CreateSwapChainForHwnd(fac, (IUnknown *)s_dev, s_hwnd, &d,
                                               NULL, NULL, &s_chain);
     if (SUCCEEDED(hr))
@@ -1457,7 +1485,8 @@ static void present(void)
         ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
         ID3D11RenderTargetView_Release(s_back_rtv);
         s_back_rtv = NULL;
-        if (FAILED(IDXGISwapChain1_ResizeBuffers(s_chain, 0, cw, ch, DXGI_FORMAT_UNKNOWN, 0))
+        if (FAILED(IDXGISwapChain1_ResizeBuffers(s_chain, 0, cw, ch, DXGI_FORMAT_UNKNOWN,
+                                                 s_tear_flags))
             || !make_back_rtv())
             return;
         s_bw = cw;
@@ -1494,7 +1523,8 @@ static void present(void)
         ID3D11DeviceContext_Draw(s_ctx, 3, 0);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, none);
     }
-    IDXGISwapChain1_Present(s_chain, s_vsync ? 1u : 0u, 0);
+    IDXGISwapChain1_Present(s_chain, s_vsync ? 1u : 0u,
+                            s_tear_flags ? DXGI_PRESENT_ALLOW_TEARING : 0u);
 }
 
 /* Copies the presented surface back into guest memory, for the executor's
