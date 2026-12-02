@@ -195,12 +195,13 @@ int main(void)
     CHECK(s_be.surf.aa_sx == 1 && s_be.surf.width == 640);
     CHECK(near_(s_be.v[1].x, 640.0f) && near_(s_be.v[1].y, 480.0f));
 
-    /* A triangle strip of four vertices is two triangles. With
-     * RECOMP_STRIP_ALT_WINDING the second one (odd) is emitted with its first two
-     * vertices swapped so it winds like the first; without it the strip's order
+    /* A triangle strip of four vertices is two triangles. By default the
+     * second one (odd) is emitted with its first two vertices swapped so it
+     * winds like the first; with RECOMP_STRIP_ALT_WINDING=0 the strip's order
      * is kept (the test runs once each way). Vertex 3 is at (1, 1). */
     {
-        const int alt = getenv("RECOMP_STRIP_ALT_WINDING") != NULL;
+        const char *aw = getenv("RECOMP_STRIP_ALT_WINDING");
+        const int alt = !(aw && strcmp(aw, "0") == 0);
 
         putf(0x2024, 1); putf(0x2028, 1); putf(0x202C, 0);
         put32(0x300C, 0xFF804020u);

@@ -1957,18 +1957,19 @@ static int batch_is_ffp(void)
  * wrong rather than dark. */
 #define NV_LIGHTS 8
 
-/* RECOMP_STRIP_ALT_WINDING, off by default: emit every odd triangle of a
- * triangle strip with its first two vertices swapped, so all of a strip's
- * triangles wind the same way, as a strip does on hardware. Left alone the
- * executor emits (i, i+1, i+2) for every i, so a back end that culls or lights
- * two-sided from the winding drops or back-lights every second triangle. */
+/* RECOMP_STRIP_ALT_WINDING, on by default (=0 turns it off): emit every odd
+ * triangle of a triangle strip with its first two vertices swapped, so all of
+ * a strip's triangles wind the same way, as a strip does on hardware. Without
+ * it the executor emits (i, i+1, i+2) for every i, and a back end that culls
+ * or lights two-sided from the winding drops or back-lights every second
+ * triangle (the D3D11 back end culls). The CPU rasteriser ignores winding. */
 static int strip_alt_winding(void)
 {
     static int on = -1;
 
     if (on < 0) {
         const char *e = getenv("RECOMP_STRIP_ALT_WINDING");
-        on = e && strcmp(e, "0") != 0;
+        on = !(e && strcmp(e, "0") == 0);
     }
     return on;
 }
