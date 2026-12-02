@@ -47,6 +47,10 @@
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 static volatile LONG s_fb_running;
+/* A GPU render back end (nv2a_d3d11.c) presents into this window itself:
+ * the window then only pumps messages (keys, F11) and keeps its title. */
+static volatile LONG s_fb_external;
+static HWND volatile s_fb_hwnd;
 static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
 static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
 
@@ -152,6 +156,20 @@ void xbox_FramebufferWindowSetAA(uint32_t sy)
     s_fb_aa_sy = sy ? sy : 1;
 }
 
+/* For a back end that presents into the window itself. Call before the
+ * window opens (it then skips its own D3D11 presenter, RECOMP_D3D_PRESENT). */
+void xbox_FramebufferWindowSetExternalPresent(int on)
+{
+    InterlockedExchange(&s_fb_external, on ? 1 : 0);
+}
+
+/* The window, once its thread has created it; NULL before then and when
+ * RECOMP_FB_WINDOW is off. */
+void *xbox_FramebufferWindowHandle(void)
+{
+    return s_fb_running ? (void *)s_fb_hwnd : NULL;
+}
+
 /* Called by the pushbuffer executor when the title flips. */
 void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
 {
@@ -159,7 +177,7 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
     LONG next;
     uint32_t bpp, x, y;
 
-    if (!s_fb_running || !fb_va || !pitch)
+    if (!s_fb_running || !fb_va || !pitch || s_fb_external)
         return;
     if (getenv("RECOMP_FB_VA"))
         return;                       /* pinned: leave the old path alone */
@@ -562,8 +580,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
 
     fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
             s_fb_width, s_fb_height);
-    if (gpu_present_enabled())
+    if (gpu_present_enabled() && !s_fb_external)
         gpu_present_init(hwnd, s_fb_width, s_fb_height);
+    s_fb_hwnd = hwnd;
 
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
@@ -572,7 +591,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (s_rgb && fb_copy_presented_frame(s_rgb)) {
+        if (s_fb_external) {
+            /* The back end draws this window; nothing to show here. */
+        } else if (s_rgb && fb_copy_presented_frame(s_rgb)) {
             /* A finished frame, published by the flip. Copied into s_rgb so
              * the dump path and GDI see one consistent image even if the
              * next flip lands mid-blit. */
@@ -632,6 +653,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     }
 
     gpu_present_shutdown();
+    s_fb_hwnd = NULL;
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
     free(s_rgb);

@@ -16,7 +16,8 @@ if(TARGET xbox_d3d8)
 endif()
 if(WIN32)
     # gpu_present.c: the framebuffer window's D3D11 presenter.
-    target_sources(xbox_video PRIVATE gpu_present.c)
+    # nv2a_d3d11.c: the NV2A render back end (RECOMP_GPU=d3d11).
+    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                           d3d11 dxgi dxguid d3dcompiler)
 else()
