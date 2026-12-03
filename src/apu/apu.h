@@ -31,6 +31,11 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned 
  * set, non-empty and not starting with '0'. */
 int apu_env_on(const char *name);
 
+/* Logs every voice the VP holds ([APU-DUMP] lines): the lists in walk
+ * order with each voice's state, active voices no list reaches, and the
+ * front end's trap state. For a title-side hook that has seen a voice stop. */
+void mcpx_apu_dump_voices(const char *why);
+
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);

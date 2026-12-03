@@ -1726,6 +1726,63 @@ static void vp_trace_positions(MCPXAPUState *d)
     }
 }
 
+/* Every voice the VP knows about, for a title-side watchdog that has seen a
+ * stream stop moving: each list in walk order with the voice's state, then
+ * any voice marked active that no list reaches (it will never be played),
+ * and the front end's trap state. Safe to call from any thread; it only
+ * reads, so a list being relinked meanwhile can print oddly. */
+void mcpx_apu_dump_voices(const char *why)
+{
+    extern MCPXAPUState *g_state;
+    MCPXAPUState *d = g_state;
+    static uint8_t seen[MCPX_HW_MAX_VOICES];
+
+    if (!d)
+        return;
+    memset(seen, 0, sizeof(seen));
+    fprintf(stderr, "[APU-DUMP] %s: FECTL=%08X FEDECMETH=%08X FEDECPARAM=%08X"
+            " idle_trap_last=%04X\n", why ? why : "",
+            d->regs[NV_PAPU_FECTL], d->regs[NV_PAPU_FEDECMETH],
+            d->regs[NV_PAPU_FEDECPARAM], d->vp.idle_trap_last);
+    for (int list = 0; list < 3; list++) {
+        uint32_t h = d->regs[voice_list_regs[list].top];
+        fprintf(stderr, "[APU-DUMP] list %d top=%04X\n", list, h);
+        for (int i = 0; h != 0xFFFF && i < MCPX_HW_MAX_VOICES; i++) {
+            uint16_t v = (uint16_t)h;
+            if (v >= MCPX_HW_MAX_VOICES) {
+                fprintf(stderr, "[APU-DUMP]   bad handle %04X\n", v);
+                break;
+            }
+            if (seen[v]) {
+                fprintf(stderr, "[APU-DUMP]   %04X again: loop\n", v);
+                break;
+            }
+            seen[v] = 1;
+            fprintf(stderr, "[APU-DUMP]   v=%04X act=%u pause=%u lock=%u"
+                    " stream=%u cbo=%u ebo=%u ssl=%d/%d cnt=%u,%u\n", v,
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                   NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                   NV_PAVS_VOICE_PAR_STATE_PAUSED),
+                    (unsigned)d->vp.voice_locked[v],
+                    voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                   NV_PAVS_VOICE_CFG_FMT_DATA_TYPE),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET,
+                                   NV_PAVS_VOICE_PAR_OFFSET_CBO),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT,
+                                   NV_PAVS_VOICE_PAR_NEXT_EBO),
+                    d->vp.ssl[v].ssl_index, d->vp.ssl[v].ssl_seg,
+                    d->vp.ssl[v].count[0], d->vp.ssl[v].count[1]);
+            h = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+        }
+    }
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++)
+        if (!seen[v] && voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
+                                       NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
+            fprintf(stderr, "[APU-DUMP]   v=%04X active but in no list\n", v);
+}
+
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {

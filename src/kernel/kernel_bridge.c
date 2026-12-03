@@ -4569,6 +4569,16 @@ static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
             uint32_t *q = g_io_apc[g_io_apc_count++];
             q[0] = apc_routine; q[1] = apc_context; q[2] = iostatus;
         } else {
+            if (g_defer_io_apc) {
+                /* Inline delivery is what wedged CRI ADX's file server
+                 * (it clears the read-pending flag before it is set), so
+                 * say when the queue forces it. */
+                static volatile LONG warned;
+                if (InterlockedIncrement(&warned) <= 20)
+                    fprintf(stderr, "  [KERNEL] file I/O APC queue full (%d):"
+                            " APC 0x%08X delivered inline\n",
+                            IO_APC_QUEUE, apc_routine);
+            }
             deliver_one_apc(apc_routine, apc_context, iostatus);
         }
     }
@@ -4838,7 +4848,8 @@ static void bridge_NtReadFile(void)
          * early looks identical to one that never started -- until you can
          * see where each one landed. */
         if (poff)
-            fprintf(stderr, "  [READ] from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
+            fprintf(stderr, "  [READ] t=%lu from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
+                    (unsigned long)GetTickCount(),
                     g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
                     (long long)off.QuadPart, length, got,
                     (uint32_t)ios.Status,
