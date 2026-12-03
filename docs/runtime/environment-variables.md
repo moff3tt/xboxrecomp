@@ -14,6 +14,30 @@ How to read the tables:
 - **Where** is the source file that reads it, so the code is one search away.
 - Values are text. A flag is "set" when the variable exists, unless the entry says `1` or non-zero is required.
 
+## Settings file
+
+A shipped title should not need a script to set these. `src/platform/recomp_config.h` lets a game's `main()` turn an INI file into the same variables before anything reads them, in three layers, strongest first:
+
+1. The environment the process started with (testing, run scripts).
+2. The INI file: player settings, and what a launcher edits. Its path is `$RECOMP_CONFIG`, or a name the game picks in the working directory (JSRF: `jsrf.ini`, written with commented defaults on the first run).
+3. The game's own defaults (`recomp_config_defaults`): the switches the title needs to run at all, which are not a player's choice.
+
+The standard keys (`recomp_config_std_keys`) are shared by every title; a game can add its own table.
+
+| Key | Values | Sets |
+|-----|--------|------|
+| `[graphics] renderer` | `gpu`, `cpu` | `RECOMP_GPU` (`d3d11`, `cpu`) |
+| `[graphics] resolution_scale` | 1-8 | `RECOMP_GPU_SCALE` |
+| `[graphics] anisotropic_filtering` | 0-16 | `RECOMP_GPU_ANISO` |
+| `[graphics] vsync` | on/off | `RECOMP_PRESENT_VSYNC` |
+| `[display] fullscreen` | on/off | `RECOMP_FULLSCREEN` |
+| `[display] window_scale` | 1-8 | `RECOMP_WINDOW_SCALE` |
+| `[input] keyboard` | on/off | `RECOMP_KEYBOARD` |
+| `[input] keyboard_mouse` | on/off | `RECOMP_MKB` |
+| `[env] NAME` | any | `NAME` as written |
+
+On/off also accepts true/false, yes/no and 1/0. Numbers outside the range are clamped. Unknown keys and invalid values are logged (`[CONFIG]` lines on stderr) and ignored. An empty value keeps the default. When a later feature needs a player setting (anti-aliasing, texture packs), it gets a key here rather than a hardcoded value.
+
 ## Bring-up and diagnostics
 
 Start here when a title does not run. See [Step 6: Iterative Debugging](../pipeline/06-debugging.md) for the workflow these belong to.
