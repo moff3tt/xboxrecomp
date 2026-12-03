@@ -19,6 +19,15 @@ if(WIN32)
     # nv2a_d3d11.c: the NV2A render back end (RECOMP_GPU=d3d11), and
     # nv2a_vsh_hlsl.c the vertex-program translation it runs programs with.
     target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c nv2a_vsh_hlsl.c tex_pack.c)
+    # SMAA (smaa/, MIT): its HLSL is embedded as a C array for the back end.
+    set(SMAA_HLSL_H ${CMAKE_CURRENT_BINARY_DIR}/smaa_hlsl.h)
+    add_custom_command(OUTPUT ${SMAA_HLSL_H}
+        COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/smaa/SMAA.hlsl
+                -DOUT=${SMAA_HLSL_H} -P ${CMAKE_CURRENT_SOURCE_DIR}/smaa/embed.cmake
+        DEPENDS smaa/SMAA.hlsl smaa/embed.cmake
+        COMMENT "Embedding SMAA.hlsl")
+    target_sources(xbox_video PRIVATE ${SMAA_HLSL_H})
+    target_include_directories(xbox_video PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                           d3d11 dxgi dxguid d3dcompiler windowscodecs uuid)
 else()
