@@ -365,6 +365,67 @@ static const char s_hlsl[] =
 "float4 ps_clear(FI i) : SV_Target { return g_clear; }\n"
 "float4 ps_present(FI i) : SV_Target { return float4(T0.Sample(S0, i.uv * g_uvscale.xy).rgb, 1); }\n";
 
+/* Full-screen passes on a finished image, kept apart from s_hlsl so they
+ * don't change the hash the cached combiner shaders are filed under. They
+ * run behind s_hlsl's vs_full. */
+static const char s_hlsl_post[] =
+"cbuffer Misc : register(b1) { float4 g_a; float4 g_b; };\n"
+"Texture2D Src : register(t0);\n"
+"SamplerState Lin : register(s0);\n"
+"struct FI { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
+/* Pixel for pixel. */
+"float4 ps_blit(FI i) : SV_Target { return Src.Load(int3(i.p.xy, 0)); }\n"
+/* Edge smoothing, at the internal resolution, 1:1 over Src. g_a.xy: 1/size,
+ * g_a.zw: size - 1; g_b.xy: contrast thresholds (absolute, relative).
+ * Where the 3x3 neighbourhood has contrast, the Sobel gradient gives the
+ * edge's direction and the pixel is averaged with points along the edge
+ * only: a staircase's steps blend into a slope, and nothing blurs across
+ * the edge. The wider pair is kept only if it stays inside the local luma
+ * range, so thin features are not smeared out. How much is blended goes
+ * with how clean the edge is: a straight step of contrast d gives a Sobel
+ * response of 4d, texture detail of the same contrast much less (its
+ * gradients cancel), and detail is left alone. */
+"float lum(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
+"float3 tap(float2 uv) { return Src.SampleLevel(Lin, uv, 0).rgb; }\n"
+"float4 ps_edge(FI i) : SV_Target {\n"
+"  int2 q = int2(i.p.xy);\n"
+"  float3 c = Src.Load(int3(q, 0)).rgb;\n"
+"  float l[9];\n"
+"  [unroll] for (int y = 0; y < 3; y++)\n"
+"    [unroll] for (int x = 0; x < 3; x++)\n"
+"      l[y * 3 + x] = lum(Src.Load(int3(clamp(q + int2(x - 1, y - 1), 0, int2(g_a.zw)), 0)).rgb);\n"
+"  float lo = min(l[4], min(min(l[1], l[7]), min(l[3], l[5])));\n"
+"  float hi = max(l[4], max(max(l[1], l[7]), max(l[3], l[5])));\n"
+"  if (hi - lo < max(g_b.x, hi * g_b.y)) return float4(c, 1);\n"
+"  float gx = (l[0] + 2.0 * l[3] + l[6]) - (l[2] + 2.0 * l[5] + l[8]);\n"
+"  float gy = (l[0] + 2.0 * l[1] + l[2]) - (l[6] + 2.0 * l[7] + l[8]);\n"
+"  float2 t = float2(-gy, gx);\n"
+"  float m = length(t);\n"
+"  float k = saturate((m / (4.0 * (hi - lo)) - 0.35) * 2.0);\n"
+"  if (k <= 0.0) return float4(c, 1);\n"
+"  t *= g_a.xy / m;\n"
+"  float2 uv = i.p.xy * g_a.xy;\n"
+"  float3 n = 0.5 * (tap(uv + 0.5 * t) + tap(uv - 0.5 * t));\n"
+"  float3 f = 0.5 * (n + 0.5 * (tap(uv + 1.5 * t) + tap(uv - 1.5 * t)));\n"
+"  float lf = lum(f);\n"
+"  return float4(lerp(c, lf < lo || lf > hi ? n : f, k), 1);\n"
+"}\n"
+/* The image onto the window. g_a.xy: uv scale (the region's share of the
+ * texture), g_b.xy: source pixels per window pixel, g_b.zw: 1/texture size.
+ * Shrinking, a grid of bilinear taps covers each window pixel's footprint
+ * (a box filter); one tap would skip source pixels past 2:1. */
+"float4 ps_down(FI i) : SV_Target {\n"
+"  float2 uv = i.uv * g_a.xy;\n"
+"  int2 n = clamp(int2(ceil(g_b.xy - 0.01)), 1, 6);\n"
+"  float2 st = g_b.xy * g_b.zw / float2(n);\n"
+"  float2 o = uv - st * (float2(n) - 1.0) * 0.5;\n"
+"  float3 s = 0;\n"
+"  for (int y = 0; y < n.y; y++)\n"
+"    for (int x = 0; x < n.x; x++)\n"
+"      s += Src.SampleLevel(Lin, o + st * float2(x, y), 0).rgb;\n"
+"  return float4(s / (float)(n.x * n.y), 1);\n"
+"}\n";
+
 /* Mirrors cbuffer Draw. */
 typedef struct {
     float    vp[4];
@@ -404,6 +465,13 @@ static uint32_t                  s_draw_seq;
 static int                       s_filter_override; /* 0 title, 1 point, 2 aniso */
 static UINT                      s_aniso = 16;      /* mipmapped textures; 0 off */
 static int                       s_edge_clamp = 1;  /* RECOMP_GPU_SPRITE_CLAMP */
+static UINT                      s_msaa = 1;        /* RECOMP_GPU_AA: samples per pixel */
+static int                       s_post_aa;         /* RECOMP_GPU_AA: edge smoothing pass */
+static ID3D11PixelShader        *s_ps_edge, *s_ps_down, *s_ps_blit;
+static ID3D11Texture2D          *s_post_tex;       /* the edge pass's output */
+static ID3D11RenderTargetView   *s_post_rtv;
+static ID3D11ShaderResourceView *s_post_srv;
+static uint32_t                  s_post_w, s_post_h;
 static int                       s_texpack;         /* RECOMP_GPU_TEX_PACK / _DUMP */
 static int                       s_cull;
 static int                       s_vsync;
@@ -479,6 +547,18 @@ static int make_ps(const char *entry, ID3D11PixelShader **out)
     return SUCCEEDED(hr);
 }
 
+static int make_ps_post(const char *entry, ID3D11PixelShader **out)
+{
+    ID3DBlob *b = compile_src(s_hlsl_post, sizeof s_hlsl_post - 1, entry, "ps_5_0");
+    HRESULT hr;
+    if (!b)
+        return 0;
+    hr = ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b),
+                                        ID3D10Blob_GetBufferSize(b), NULL, out);
+    ID3D10Blob_Release(b);
+    return SUCCEEDED(hr);
+}
+
 /* The sprite-box geometry shader (s_hlsl gs), for s_hlsl's vs (`clip` 0) or
  * for nv2a_vsh_hlsl.c's, whose output also has clip distances. */
 static int make_gs(int clip, ID3D11GeometryShader **out)
@@ -542,9 +622,21 @@ static int ensure_device(void)
         d3d_log("D3D11CreateDevice", hr);
         return 0;
     }
+    while (s_msaa > 1) {
+        UINT qc = 0, qd = 0;
+        if (SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(s_dev,
+                          DXGI_FORMAT_B8G8R8A8_UNORM, s_msaa, &qc)) && qc
+            && SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(s_dev,
+                          DXGI_FORMAT_D32_FLOAT_S8X24_UINT, s_msaa, &qd)) && qd)
+            break;
+        fprintf(stderr, "  [GPU-D3D11] %ux MSAA not supported\n", s_msaa);
+        s_msaa >>= 1;
+    }
     if (!make_vs("vs", &s_vs, &vsb) || !make_vs("vs_full", &s_vs_full, NULL)
         || !make_ps("ps", &s_ps) || !make_ps("ps_clear", &s_ps_clear)
         || !make_ps("ps_present", &s_ps_present)
+        || !make_ps_post("ps_blit", &s_ps_blit) || !make_ps_post("ps_edge", &s_ps_edge)
+        || !make_ps_post("ps_down", &s_ps_down)
         || !make_gs(0, &s_gs) || !make_gs(1, &s_gs_cd)) {
         if (vsb) ID3D10Blob_Release(vsb);
         return 0;
@@ -611,7 +703,8 @@ static int ensure_device(void)
     }
     ps_variants_init();
     s_failed = 0;
-    fprintf(stderr, "  [GPU-D3D11] device ready (internal scale %ux)\n", s_scale);
+    fprintf(stderr, "  [GPU-D3D11] device ready (internal scale %ux, MSAA %ux%s)\n",
+            s_scale, s_msaa, s_post_aa ? ", edge smoothing" : "");
     return 1;
 }
 
@@ -626,9 +719,11 @@ typedef struct {
     uint32_t region_w, region_h, aa_sx, aa_sy;
     uint32_t last_frame;
     uint64_t mem_hash;                  /* guest bytes under it, when last known */
-    ID3D11Texture2D          *tex;
-    ID3D11RenderTargetView   *rtv;
+    ID3D11Texture2D          *tex;      /* single-sampled: what is read */
+    ID3D11RenderTargetView   *rtv;      /* what is drawn to: tex, or ms */
     ID3D11ShaderResourceView *srv;
+    ID3D11Texture2D          *ms;       /* MSAA: drawn to, resolved into tex */
+    int                       dirty;    /* ms holds pixels tex does not */
     ID3D11Texture2D          *copy;     /* sampled while bound: a snapshot */
     ID3D11ShaderResourceView *copy_srv;
     uint32_t copy_seq;
@@ -683,27 +778,42 @@ static void rt_release(Rt *rt)
     if (rt->srv)      ID3D11ShaderResourceView_Release(rt->srv);
     if (rt->rtv)      ID3D11RenderTargetView_Release(rt->rtv);
     if (rt->tex)      ID3D11Texture2D_Release(rt->tex);
+    if (rt->ms)       ID3D11Texture2D_Release(rt->ms);
     memset(rt, 0, sizeof *rt);
 }
 
-static int make_color_tex(uint32_t w, uint32_t h, UINT bind, ID3D11Texture2D **tex)
+static int make_color_tex_ms(uint32_t w, uint32_t h, UINT bind, UINT samples,
+                            ID3D11Texture2D **tex)
 {
     D3D11_TEXTURE2D_DESC td;
     memset(&td, 0, sizeof td);
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
+    td.SampleDesc.Count = samples;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = bind;
     return SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, tex));
 }
 
+static int make_color_tex(uint32_t w, uint32_t h, UINT bind, ID3D11Texture2D **tex)
+{
+    return make_color_tex_ms(w, h, bind, 1, tex);
+}
+
+/* With MSAA (s_msaa > 1) a target is drawn into a multisampled texture and
+ * resolved into `tex` only when something reads it: a texture stage, the
+ * present, a readback. */
 static int rt_create(Rt *rt, uint32_t w, uint32_t h)
 {
+    ID3D11Texture2D *draw;
     if (!make_color_tex(w * s_scale, h * s_scale,
                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &rt->tex)
-        || FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)rt->tex,
-                                                      NULL, &rt->rtv))
+        || (s_msaa > 1 && !make_color_tex_ms(w * s_scale, h * s_scale,
+                                             D3D11_BIND_RENDER_TARGET, s_msaa, &rt->ms)))
+        return 0;
+    draw = rt->ms ? rt->ms : rt->tex;
+    if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)draw,
+                                                   NULL, &rt->rtv))
         || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)rt->tex,
                                                         NULL, &rt->srv)))
         return 0;
@@ -711,6 +821,17 @@ static int rt_create(Rt *rt, uint32_t w, uint32_t h)
     rt->h = h;
     return 1;
 }
+
+static void rt_resolve(Rt *rt)
+{
+    if (rt->ms && rt->dirty)
+        ID3D11DeviceContext_ResolveSubresource(s_ctx, (ID3D11Resource *)rt->tex, 0,
+                                               (ID3D11Resource *)rt->ms, 0,
+                                               DXGI_FORMAT_B8G8R8A8_UNORM);
+    rt->dirty = 0;
+}
+
+static void blit_into(Rt *rt, uint32_t w, uint32_t h);
 
 static Rt *rt_find(uint32_t va)
 {
@@ -748,8 +869,13 @@ static Rt *rt_get(const Nv2aSurface *s)
         }
         box.left = 0; box.top = 0; box.front = 0;
         box.right = old.w * s_scale; box.bottom = old.h * s_scale; box.back = 1;
+        rt_resolve(&old);
         ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)rt->tex, 0, 0, 0, 0,
                                                   (ID3D11Resource *)old.tex, 0, &box);
+        /* A multisampled copy takes the whole texture: draw the old pixels
+         * into the new one instead (their samples become one colour). */
+        if (rt->ms)
+            blit_into(rt, old.w * s_scale, old.h * s_scale);
         rt->va = old.va;
         rt->region_w = old.region_w; rt->region_h = old.region_h;
         rt->mem_hash = old.mem_hash;
@@ -777,6 +903,7 @@ static Rt *rt_get(const Nv2aSurface *s)
         {
             static const float zero[4] = {0, 0, 0, 0};
             ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rt->rtv, zero);
+            rt->dirty = 1;
         }
     }
     rt->bpp = s->bytes_per_pixel;
@@ -826,7 +953,7 @@ static Zb *zb_get(uint32_t va, uint32_t w, uint32_t h)
     memset(&td, 0, sizeof td);
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-    td.SampleDesc.Count = 1;
+    td.SampleDesc.Count = s_msaa;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &z->tex))
@@ -1328,12 +1455,18 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
                 src->copy_seq = 0;
             }
             if (src->copy_seq != s_draw_seq) {
-                ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)src->copy,
-                                                 (ID3D11Resource *)src->tex);
+                if (src->ms)
+                    ID3D11DeviceContext_ResolveSubresource(s_ctx, (ID3D11Resource *)src->copy, 0,
+                                                           (ID3D11Resource *)src->ms, 0,
+                                                           DXGI_FORMAT_B8G8R8A8_UNORM);
+                else
+                    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)src->copy,
+                                                     (ID3D11Resource *)src->tex);
                 src->copy_seq = s_draw_seq;
             }
             srv2d[st] = src->copy_srv;
         } else {
+            rt_resolve(src);
             srv2d[st] = src->srv;
         }
         tsz[0] = (float)(src->w * s_scale);
@@ -2574,6 +2707,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (cb.ext[1])
         ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
     rt->last_frame = s_frame;
+    rt->dirty = 1;
 }
 
 static void misc_cb(const float clear[4], float u, float v)
@@ -2590,6 +2724,80 @@ static void misc_cb(const float clear[4], float u, float v)
         memcpy(ms.pData, &m, sizeof m);
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_cb_misc, 0);
     }
+}
+
+static void misc_cb2(const float a[4], const float b[4])
+{
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_cb_misc, 0,
+                                          D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        memcpy(ms.pData, a, 16);
+        memcpy((uint8_t *)ms.pData + 16, b, 16);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_cb_misc, 0);
+    }
+}
+
+/* A full-target pass with `ps` reading `src`, into `rtv` (w x h), within
+ * the scissor box (0,0)-(sw,sh). */
+static void full_pass(ID3D11RenderTargetView *rtv, float w, float h, LONG sw, LONG sh,
+                      ID3D11PixelShader *ps, ID3D11ShaderResourceView *src)
+{
+    ID3D11ShaderResourceView *none[8] = {0};
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sc;
+    vp.TopLeftX = 0; vp.TopLeftY = 0; vp.Width = w; vp.Height = h;
+    vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
+    sc.left = 0; sc.top = 0; sc.right = sw; sc.bottom = sh;
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs[0]);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_bs_opaque, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, s_ds_off, 0);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_vs_full, NULL, 0);
+    ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 1, 1, &s_cb_misc);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &src);
+    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp_linear);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, none);
+}
+
+/* A grown multisampled target: its single-sampled copy already holds the
+ * old pixels (w x h, scaled); draw them into the samples. */
+static void blit_into(Rt *rt, uint32_t w, uint32_t h)
+{
+    static const float zero[4] = {0, 0, 0, 0};
+    ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rt->rtv, zero);
+    full_pass(rt->rtv, (float)(rt->w * s_scale), (float)(rt->h * s_scale),
+              (LONG)w, (LONG)h, s_ps_blit, rt->srv);
+    rt->dirty = 1;
+}
+
+/* The edge pass's target: the size of the presented texture. */
+static int post_target(uint32_t w, uint32_t h)
+{
+    if (s_post_tex && s_post_w == w && s_post_h == h)
+        return 1;
+    if (s_post_srv) ID3D11ShaderResourceView_Release(s_post_srv);
+    if (s_post_rtv) ID3D11RenderTargetView_Release(s_post_rtv);
+    if (s_post_tex) ID3D11Texture2D_Release(s_post_tex);
+    s_post_srv = NULL; s_post_rtv = NULL; s_post_tex = NULL; s_post_w = s_post_h = 0;
+    if (!make_color_tex(w, h, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                        &s_post_tex)
+        || FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)s_post_tex,
+                                                      NULL, &s_post_rtv))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_post_tex,
+                                                        NULL, &s_post_srv))) {
+        d3d_log("edge pass target", E_FAIL);
+        s_post_aa = 0;
+        return 0;
+    }
+    s_post_w = w; s_post_h = h;
+    return 1;
 }
 
 static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
@@ -2640,6 +2848,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         }
     }
     rt->last_frame = s_frame;
+    rt->dirty = 1;
 }
 
 /* ── Presentation ──────────────────────────────────────────────────────── */
@@ -2729,10 +2938,11 @@ static void present(void)
 {
     static const float black[4] = {0, 0, 0, 1};
     ID3D11ShaderResourceView *none[8] = {0};
-    uint32_t va, pitch, cw, ch;
+    ID3D11ShaderResourceView *src;
+    uint32_t va, pitch, cw, ch, tw, th;
     D3D11_VIEWPORT vp;
     D3D11_RECT sc;
-    float lw, lh, k;
+    float lw, lh, k, a[4], b[4];
     Rt *rt;
 
     if (!ensure_chain())
@@ -2749,9 +2959,26 @@ static void present(void)
         s_bw = cw;
         s_bh = ch;
     }
+    if (nv2a_backend_presented(&va, &pitch) && (rt = rt_find(va)) && rt->region_w) {
+        rt_resolve(rt);
+        src = rt->srv;
+        tw = rt->w * s_scale;
+        th = rt->h * s_scale;
+        if (s_post_aa && post_target(tw, th)) {
+            a[0] = 1.0f / (float)tw; a[1] = 1.0f / (float)th;
+            a[2] = (float)(tw - 1); a[3] = (float)(th - 1);
+            b[0] = 0.05f; b[1] = 0.125f; b[2] = b[3] = 0.0f;
+            misc_cb2(a, b);
+            full_pass(s_post_rtv, (float)tw, (float)th, (LONG)(rt->region_w * s_scale),
+                      (LONG)(rt->region_h * s_scale), s_ps_edge, rt->srv);
+            src = s_post_srv;
+        }
+    } else {
+        rt = NULL;
+    }
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_back_rtv, NULL);
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_back_rtv, black);
-    if (nv2a_backend_presented(&va, &pitch) && (rt = rt_find(va)) && rt->region_w) {
+    if (rt) {
         /* The frame's logical shape (the anti-aliased surface is 2x in each
          * scaled direction), fitted and centred. */
         lw = (float)rt->region_w / (float)rt->aa_sx;
@@ -2764,7 +2991,14 @@ static void present(void)
         vp.MinDepth = 0.0f;
         vp.MaxDepth = 1.0f;
         sc.left = 0; sc.top = 0; sc.right = (LONG)s_bw; sc.bottom = (LONG)s_bh;
-        misc_cb(NULL, (float)rt->region_w / (float)rt->w, (float)rt->region_h / (float)rt->h);
+        a[0] = (float)rt->region_w / (float)rt->w;
+        a[1] = (float)rt->region_h / (float)rt->h;
+        a[2] = a[3] = 0.0f;
+        b[0] = (float)(rt->region_w * s_scale) / vp.Width;
+        b[1] = (float)(rt->region_h * s_scale) / vp.Height;
+        b[2] = 1.0f / (float)tw;
+        b[3] = 1.0f / (float)th;
+        misc_cb2(a, b);
         ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
         ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
         ID3D11DeviceContext_RSSetState(s_ctx, s_rs[0]);
@@ -2773,9 +3007,10 @@ static void present(void)
         ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
         ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ID3D11DeviceContext_VSSetShader(s_ctx, s_vs_full, NULL, 0);
-        ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_present, NULL, 0);
+        ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_down, NULL, 0);
         ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 1, 1, &s_cb_misc);
-        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &rt->srv);
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &src);
         ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp_linear);
         ID3D11DeviceContext_Draw(s_ctx, 3, 0);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, none);
@@ -2819,6 +3054,7 @@ static void be_present_sync(void)
         sw = td.Width;
         shh = td.Height;
     }
+    rt_resolve(rt);
     ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)staging, (ID3D11Resource *)rt->tex);
     if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &ms)))
         return;
@@ -2891,7 +3127,13 @@ static void gpu_shot(void)
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st)))
         return;
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)rt->tex);
+    rt_resolve(rt);
+    /* With edge smoothing, what present() showed: its pass is the same size. */
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st,
+                                     (ID3D11Resource *)(s_post_aa && s_post_tex
+                                                        && s_post_w == td.Width
+                                                        && s_post_h == td.Height
+                                                        ? s_post_tex : rt->tex));
     if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &ms))) {
         snprintf(path, sizeof path, "%s-%03d.bmp", trig, n++);
         if ((f = fopen(path, "wb")) != NULL) {
@@ -2921,8 +3163,8 @@ static void be_flip(void)
 
     if (!s_dev)
         return;
-    gpu_shot();
     present();
+    gpu_shot();
     s_frame++;
     if ((s_frame % 120) == 0) {
         if (s_tex_nfree >= 0)
@@ -2959,12 +3201,24 @@ int nv2a_d3d11_install(void)
         int v = atoi(e);
         s_aniso = v < 2 ? 0u : v > 16 ? 16u : (UINT)v;
     }
+    /* RECOMP_GPU_AA: off, post, msaa2/msaa4/msaa8, or msaaN+post. */
+    if ((e = getenv("RECOMP_GPU_AA")) != NULL) {
+        const char *m = strstr(e, "msaa");
+        if (!m) m = strstr(e, "MSAA");
+        if (m) {
+            int v = atoi(m + 4);
+            s_msaa = v >= 8 ? 8u : v >= 4 ? 4u : v >= 2 ? 2u : 1u;
+        }
+        s_post_aa = strstr(e, "post") || strstr(e, "POST") || strstr(e, "fxaa")
+                 || strstr(e, "FXAA");
+    }
     s_texpack = tex_pack_init();
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
     nv2a_backend_register_with_present_sync(&s_backend, be_present_sync);
-    fprintf(stderr, "  [GPU-D3D11] NV2A back end registered (scale %ux)\n", s_scale);
+    fprintf(stderr, "  [GPU-D3D11] NV2A back end registered (scale %ux, AA %s%ux%s)\n",
+            s_scale, "MSAA ", s_msaa, s_post_aa ? " + edge smoothing" : "");
     return 1;
 }
 

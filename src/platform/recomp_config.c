@@ -29,11 +29,17 @@ static int cfg_setenv(const char *name, const char *value)
 /* ── Standard keys ─────────────────────────────────────────────────────── */
 
 static const char *const k_renderer[] = { "gpu=d3d11", "d3d11=d3d11", "cpu=cpu", NULL };
+static const char *const k_aa[] = {
+    "off=off", "none=off", "post=post", "fxaa=post",
+    "msaa2=msaa2", "msaa4=msaa4", "msaa8=msaa8",
+    "msaa2+post=msaa2+post", "msaa4+post=msaa4+post", "msaa8+post=msaa8+post", NULL
+};
 
 const RecompConfigKey recomp_config_std_keys[] = {
     { "graphics", "renderer",              "RECOMP_GPU",           RECOMP_CFG_ENUM, 0, 0,  k_renderer },
     { "graphics", "resolution_scale",      "RECOMP_GPU_SCALE",     RECOMP_CFG_INT,  1, 8,  NULL },
     { "graphics", "anisotropic_filtering", "RECOMP_GPU_ANISO",     RECOMP_CFG_INT,  0, 16, NULL },
+    { "graphics", "anti_aliasing",         "RECOMP_GPU_AA",        RECOMP_CFG_ENUM, 0, 0,  k_aa },
     { "graphics", "vsync",                 "RECOMP_PRESENT_VSYNC", RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "graphics", "texture_pack",          "RECOMP_GPU_TEX_PACK",  RECOMP_CFG_STRING, 0, 0, NULL },
     { "graphics", "texture_dump",          "RECOMP_GPU_TEX_DUMP",  RECOMP_CFG_STRING, 0, 0, NULL },
