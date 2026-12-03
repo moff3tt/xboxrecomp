@@ -29,6 +29,12 @@
  *   RECOMP_GPU=d3d11        use this back end (nv2a_d3d11_install)
  *   RECOMP_GPU_SCALE=<n>    internal resolution multiplier, 1-8 (default 1)
  *   RECOMP_GPU_FILTER=point|aniso   override the title's texture filters
+ *                           (aniso: every texture, 2D art included)
+ *   RECOMP_GPU_ANISO=<n>    anisotropic filtering for textures the title
+ *                           mipmaps with a linear minify, 0 or 2-16
+ *                           (default 16; 0 keeps the title's filter)
+ *   RECOMP_GPU_SPRITE_CLAMP=0  let 2D sprites sample past their edges when
+ *                           scaled (faint lines along menu art; s_hlsl gs)
  *   RECOMP_GPU_CULL=0       ignore the title's face culling (the CPU path
  *                           never culls; on by default here)
  *   RECOMP_GPU_READBACK=1   copy every presented frame back to guest memory
@@ -88,7 +94,7 @@ static const char s_hlsl[] =
 "  uint4  g_flags;   /* control>>8, r0.a from t0, clip-plane mode, mode */\n"
 "  float4 g_fc0, g_fc1, g_fogc;\n"
 "  float4 g_st[4];   /* uv scale, has texture, cube */\n"
-"  uint4  g_ext;     /* w-buffer */\n"
+"  uint4  g_ext;     /* w-buffer, sprite-clamp stage mask (gs) */\n"
 "};\n"
 "cbuffer Misc : register(b1) { float4 g_clear; float4 g_uvscale; };\n"
 "Texture2D T0 : register(t0); Texture2D T1 : register(t1);\n"
@@ -122,9 +128,17 @@ static const char s_hlsl[] =
 "  float4 t2 : TC2; float4 t3 : TC3; float fog : FOG; };\n"
 "struct PI { float4 p : SV_Position; float4 c0 : COLOR0; float4 c1 : COLOR1;\n"
 "  float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2;\n"
-"  float4 t3 : TEXCOORD3; float fog : TEXCOORD4; float wz : TEXCOORD5; };\n"
+"  float4 t3 : TEXCOORD3; float fog : TEXCOORD4; float wz : TEXCOORD5;\n"
+"  nointerpolation float4 b0 : BOX0; nointerpolation float4 b1 : BOX1;\n"
+"  nointerpolation float4 b2 : BOX2; nointerpolation float4 b3 : BOX3;\n"
+"#ifdef GS_CD\n"
+"  float2 cd : SV_ClipDistance0;\n"
+"#endif\n"
+"};\n"
+"#define NO_BOX float4(1e30, 1e30, -1e30, -1e30)\n"
 "PI vs(VI i) {\n"
 "  PI o;\n"
+"  o.b0 = NO_BOX; o.b1 = NO_BOX; o.b2 = NO_BOX; o.b3 = NO_BOX;\n"
 "  float rhw = i.pos.w;\n"
 "  float w = (rhw > 0.0 && rhw < 1e30) ? 1.0 / rhw : 1.0;\n"
 "  float2 ndc = i.pos.xy * g_vp.xy + float2(-1.0, 1.0);\n"
@@ -139,6 +153,66 @@ static const char s_hlsl[] =
 "    o.fog = 1;\n"
 "  }\n"
 "  return o;\n"
+"}\n"
+/* Sprites (bind_stage's `edge_clamp`). A triangle drawn flat to the screen
+ * whose coordinates for a stage are aligned with it -- u the same along
+ * its vertical edges, v along its horizontal ones, as for either half of a
+ * 2D quad -- gets that stage's coordinate box, and the pixel shader keeps
+ * samples half a texel inside it. At the native resolution every pixel of
+ * a 1:1 sprite samples a texel centre; scaled up, the pixels along its
+ * edges sample between its last texel and the one beyond (the wrapped
+ * opposite edge, a neighbour in an atlas), which showed as faint lines
+ * along the edges of JSRF's menu art and title text. */
+"float2 st_uv(float4 c, uint st, uint mode) {\n"
+"  float q = c.w != 0.0 ? c.w : 1.0;\n"
+"  return (mode == 3 ? c.xy : c.xy / q) * g_st[st].xy;\n"
+"}\n"
+"float4 sprite_box(float2 p[3], float2 uv[3]) {\n"
+"  float2 lo = min(min(p[0], p[1]), p[2]), hi = max(max(p[0], p[1]), p[2]);\n"
+"  float2 eps = max(hi - lo, 1e-6) * 1e-3;\n"
+"  float2 ulo = min(min(uv[0], uv[1]), uv[2]), uhi = max(max(uv[0], uv[1]), uv[2]);\n"
+"  float2 ueps = max(uhi - ulo, 1e-6) * 1e-3;\n"
+"  bool hor = false, ver = false, ok = true;\n"
+"  [unroll] for (uint e = 0; e < 3; e++) {\n"
+"    uint a = e, b = (e + 1) % 3;\n"
+"    float2 dp = abs(p[a] - p[b]), du = abs(uv[a] - uv[b]);\n"
+"    if (dp.x < eps.x) { ver = true; ok = ok && du.x < ueps.x; }\n"
+"    if (dp.y < eps.y) { hor = true; ok = ok && du.y < ueps.y; }\n"
+"  }\n"
+"  return (ok && hor && ver) ? float4(ulo, uhi) : NO_BOX;\n"
+"}\n"
+"[maxvertexcount(3)]\n"
+"void gs(triangle PI i[3], inout TriangleStream<PI> s) {\n"
+"  float4 bx[4] = { NO_BOX, NO_BOX, NO_BOX, NO_BOX };\n"
+"  float w = i[0].p.w;\n"
+"  if (abs(i[1].p.w - w) <= abs(w) * 1e-5 && abs(i[2].p.w - w) <= abs(w) * 1e-5) {\n"
+"    float2 p[3] = { i[0].p.xy / w, i[1].p.xy / w, i[2].p.xy / w };\n"
+"    [unroll] for (uint st = 0; st < 4; st++) {\n"
+"      if (!((g_ext.y >> st) & 1)) continue;\n"
+"      uint mode = g_flags.w == 2 ? (g_alpha.w >> (st * 5)) & 31 : 1;\n"
+"      float4 c0 = st == 0 ? i[0].t0 : st == 1 ? i[0].t1 : st == 2 ? i[0].t2 : i[0].t3;\n"
+"      float4 c1 = st == 0 ? i[1].t0 : st == 1 ? i[1].t1 : st == 2 ? i[1].t2 : i[1].t3;\n"
+"      float4 c2 = st == 0 ? i[2].t0 : st == 1 ? i[2].t1 : st == 2 ? i[2].t2 : i[2].t3;\n"
+"      float2 uv[3] = { st_uv(c0, st, mode), st_uv(c1, st, mode), st_uv(c2, st, mode) };\n"
+"      if (mode >= 1 && mode <= 3) bx[st] = sprite_box(p, uv);\n"
+"    }\n"
+"  }\n"
+"  [unroll] for (uint k = 0; k < 3; k++) {\n"
+"    PI o = i[k];\n"
+"    o.b0 = bx[0]; o.b1 = bx[1]; o.b2 = bx[2]; o.b3 = bx[3];\n"
+"    s.Append(o);\n"
+"  }\n"
+"}\n"
+"float2 box_clamp(float2 uv, float4 bx, float2 dim) {\n"
+"  if (bx.x > bx.z) return uv;\n"
+"  float2 h = 0.5 / dim, mid = (bx.xy + bx.zw) * 0.5;\n"
+"  return clamp(uv, min(bx.xy + h, mid), max(bx.zw - h, mid));\n"
+"}\n"
+"float2 tdim(uint st) {\n"
+"  uint w, h;\n"
+"  if (st == 0) T0.GetDimensions(w, h); else if (st == 1) T1.GetDimensions(w, h);\n"
+"  else if (st == 2) T2.GetDimensions(w, h); else T3.GetDimensions(w, h);\n"
+"  return float2(w, h);\n"
 "}\n"
 "float4 samp(uint st, float2 uv, float2 gx, float2 gy) {\n"
 "  if (st == 0) return T0.SampleGrad(S0, uv, gx, gy);\n"
@@ -231,6 +305,7 @@ static const char s_hlsl[] =
 "  float4 o;\n"
 "  if (K_MODE == 2) {\n"
 "    float4 tc[4] = { i.t0, i.t1, i.t2, i.t3 };\n"
+"    float4 bx[4] = { i.b0, i.b1, i.b2, i.b3 };\n"
 "    float4 t[4];\n"
 "    bool kill = false;\n"
 "    [unroll] for (uint st = 0; st < 4; st++) {\n"
@@ -240,6 +315,7 @@ static const char s_hlsl[] =
 "      float2 uv = (mode == 3 ? c.xy : c.xy / q) * g_st[st].xy;\n"
 "      float2 gx = ddx(uv), gy = ddy(uv);\n"
 "      float3 dgx = ddx(c.xyz), dgy = ddy(c.xyz);\n"
+"      if (bx[st].x <= bx[st].z) uv = box_clamp(uv, bx[st], tdim(st));\n"
 "      float4 r = 0;\n"
 "      if (mode == 0) r = float4(0, 0, 0, 1);\n"
 "      else if (mode == 1 || mode == 2 || mode == 3) {\n"
@@ -257,7 +333,7 @@ static const char s_hlsl[] =
 "    if (kill) discard;\n"
 "    o = combine(i.c0, i.c1, i.fog, t);\n"
 "  } else if (K_MODE == 1) {\n"
-"    o = i.c0 * T0.Sample(S0, i.t0.xy * g_st[0].xy);\n"
+"    o = i.c0 * T0.Sample(S0, box_clamp(i.t0.xy * g_st[0].xy, i.b0, tdim(0)));\n"
 "  } else {\n"
 "    o = i.c0;\n"
 "  }\n"
@@ -315,6 +391,7 @@ typedef struct { float clear[4]; float uvscale[4]; } MiscCB;
 static ID3D11Device             *s_dev;
 static ID3D11DeviceContext      *s_ctx;
 static ID3D11VertexShader       *s_vs, *s_vs_full;
+static ID3D11GeometryShader     *s_gs, *s_gs_cd;   /* sprite boxes; _cd: vertex programs */
 static ID3D11PixelShader        *s_ps, *s_ps_clear, *s_ps_present;
 static ID3D11InputLayout        *s_layout;
 static ID3D11Buffer             *s_vb, *s_cb, *s_cb_misc;
@@ -328,6 +405,8 @@ static uint32_t                  s_scale = 1;
 static uint32_t                  s_frame;
 static uint32_t                  s_draw_seq;
 static int                       s_filter_override; /* 0 title, 1 point, 2 aniso */
+static UINT                      s_aniso = 16;      /* mipmapped textures; 0 off */
+static int                       s_edge_clamp = 1;  /* RECOMP_GPU_SPRITE_CLAMP */
 static int                       s_cull;
 static int                       s_vsync;
 /* The swap chain was made with ALLOW_TEARING: Present(0) then never waits
@@ -402,6 +481,29 @@ static int make_ps(const char *entry, ID3D11PixelShader **out)
     return SUCCEEDED(hr);
 }
 
+/* The sprite-box geometry shader (s_hlsl gs), for s_hlsl's vs (`clip` 0) or
+ * for nv2a_vsh_hlsl.c's, whose output also has clip distances. */
+static int make_gs(int clip, ID3D11GeometryShader **out)
+{
+    static const char cd[] = "#define GS_CD 1\n";
+    size_t n = sizeof s_hlsl - 1, h = clip ? sizeof cd - 1 : 0;
+    char *src = (char *)malloc(n + h);
+    ID3DBlob *b;
+    HRESULT hr = E_FAIL;
+
+    if (!src)
+        return 0;
+    memcpy(src, cd, h);
+    memcpy(src + h, s_hlsl, n);
+    if ((b = compile_src(src, n + h, "gs", "gs_5_0")) != NULL) {
+        hr = ID3D11Device_CreateGeometryShader(s_dev, ID3D10Blob_GetBufferPointer(b),
+                                               ID3D10Blob_GetBufferSize(b), NULL, out);
+        ID3D10Blob_Release(b);
+    }
+    free(src);
+    return SUCCEEDED(hr);
+}
+
 static int make_buffer(UINT bytes, UINT bind, ID3D11Buffer **out)
 {
     D3D11_BUFFER_DESC d;
@@ -444,7 +546,8 @@ static int ensure_device(void)
     }
     if (!make_vs("vs", &s_vs, &vsb) || !make_vs("vs_full", &s_vs_full, NULL)
         || !make_ps("ps", &s_ps) || !make_ps("ps_clear", &s_ps_clear)
-        || !make_ps("ps_present", &s_ps_present)) {
+        || !make_ps("ps_present", &s_ps_present)
+        || !make_gs(0, &s_gs) || !make_gs(1, &s_gs_cd)) {
         if (vsb) ID3D10Blob_Release(vsb);
         return 0;
     }
@@ -1118,6 +1221,12 @@ static ID3D11SamplerState *texture_sampler(const Nv2aTexture *t, int has_mips)
 
     memset(&d, 0, sizeof d);
     d.Filter = F[(min_lin << 2) | (mag_lin << 1) | mip_lin];
+    /* Textures the title mipmaps are 3D surfaces seen at an angle; the 2D
+     * art (menus, HUD, fonts) has no mips and keeps the title's filter. */
+    if (has_mips && min_lin && s_aniso > 1) {
+        d.Filter = D3D11_FILTER_ANISOTROPIC;
+        d.MaxAnisotropy = s_aniso;
+    }
     if (s_filter_override == 1)
         d.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     else if (s_filter_override == 2) {
@@ -1130,6 +1239,9 @@ static ID3D11SamplerState *texture_sampler(const Nv2aTexture *t, int has_mips)
     unpack(t->border, d.BorderColor);
     d.ComparisonFunc = D3D11_COMPARISON_NEVER;
     d.MaxLOD = has_mips ? D3D11_FLOAT32_MAX : 0.0f;
+    /* SET_TEXTURE_FILTER MIPMAP_LOD_BIAS: bits 0-12, signed, 8 fraction bits. */
+    if (has_mips)
+        d.MipLODBias = (float)(((int32_t)(t->filter << 19)) >> 19) / 256.0f;
     return sampler_state(&d);
 }
 
@@ -1149,8 +1261,10 @@ static Rt *rt_for_texture(uint32_t va, const Rt *bound)
 
 /* What stage `st` samples, and the scale that turns its coordinates into
  * 0..1. `texel_uv`: the coordinates are in texels whatever the format (the
- * fixed uv of a non-combiner batch). */
-static void bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
+ * fixed uv of a non-combiner batch). Returns whether the stage samples a
+ * 2D texture without mips (2D art, a render target), whose sprites the
+ * geometry shader keeps from sampling past their edges (s_hlsl gs). */
+static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
                        ID3D11ShaderResourceView **srv2d, ID3D11ShaderResourceView **srvcube,
                        ID3D11SamplerState **samp, float out[4])
 {
@@ -1160,7 +1274,7 @@ static void bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
     out[0] = out[1] = 1.0f; out[2] = 0.0f; out[3] = 0.0f;
     *samp = s_samp_linear;
     if (!t)
-        return;
+        return 0;
     rect = texel_uv || t->rect;
     src = t->cube ? NULL : rt_for_texture(t->offset, bound);
     if (src) {
@@ -1177,7 +1291,7 @@ static void bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
                     || FAILED(ID3D11Device_CreateShaderResourceView(
                            s_dev, (ID3D11Resource *)src->copy, NULL, &src->copy_srv))) {
                     out[2] = 0.0f;
-                    return;
+                    return 0;
                 }
                 src->copy_seq = 0;
             }
@@ -1191,12 +1305,12 @@ static void bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
             srv2d[st] = src->srv;
         }
         *samp = texture_sampler(t, 0);
-        return;
+        return 1;
     }
     {
         ID3D11ShaderResourceView *v = tex_get(t);
         if (!v)
-            return;
+            return 0;
         if (t->cube)
             srvcube[st] = v;
         else
@@ -1206,6 +1320,7 @@ static void bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
         out[2] = 1.0f;
         out[3] = t->cube ? 1.0f : 0.0f;
         *samp = texture_sampler(t, tex_wants_mips(t));
+        return !t->cube && !tex_wants_mips(t);
     }
 }
 
@@ -2192,6 +2307,58 @@ static int be_program_check(const Nv2aVshBatch *vb, const uint32_t *idx,
     return ok;
 }
 
+/* RECOMP_GPU_SHOT_LOG=1: the frame a RECOMP_GPU_SHOT screenshot shows also
+ * has its draws logged, one line each: the surface, vertex count, screen
+ * box (CPU-transformed batches) and per texture stage its shape, wrap
+ * modes, filter and the batch's coordinate range in texels. */
+static int s_shot_armed, s_shot_log;
+
+static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
+{
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    char line[1024];
+    int n, st;
+    uint32_t i;
+
+    n = snprintf(line, sizeof line, "  [DRAW] rt=%08X mode=%d n=%u%s blend=%u",
+                 s->color_va, mode, b->count, b->program ? " vsh" : "",
+                 b->state->blend_enable);
+    if (b->vertices) {
+        for (i = 0; i < b->count; i++) {
+            const Nv2aVertex *v = &b->vertices[i];
+            if (v->x < x0) x0 = v->x;
+            if (v->x > x1) x1 = v->x;
+            if (v->y < y0) y0 = v->y;
+            if (v->y > y1) y1 = v->y;
+        }
+        n += snprintf(line + n, sizeof line - n, " xy=[%.2f,%.2f]-[%.2f,%.2f]", x0, y0, x1, y1);
+    }
+    for (st = 0; st < 4 && n < (int)sizeof line - 160; st++) {
+        const Nv2aTexture *t = mode == 2 ? b->stages[st] : st == 0 ? b->texture : NULL;
+        float u0 = 1e30f, v0 = 1e30f, u1 = -1e30f, v1 = -1e30f;
+        if (!t)
+            continue;
+        if (b->vertices)
+            for (i = 0; i < b->count; i++) {
+                const Nv2aVertex *v = &b->vertices[i];
+                float q = mode == 2 && v->tex[st][3] != 0.0f ? v->tex[st][3] : 1.0f;
+                float u = mode == 2 ? v->tex[st][0] / q : v->u;
+                float w = mode == 2 ? v->tex[st][1] / q : v->v;
+                if (mode == 2 && !t->rect) { u *= (float)t->width; w *= (float)t->height; }
+                if (u < u0) u0 = u;
+                if (u > u1) u1 = u;
+                if (w < v0) v0 = w;
+                if (w > v1) v1 = w;
+            }
+        n += snprintf(line + n, sizeof line - n,
+                      " | s%d %08X %ux%u c%02X a%u%u f%08X l%u%s%s uv=[%.2f,%.2f]-[%.2f,%.2f]",
+                      st, t->offset, t->width, t->height, t->color, t->addr_u, t->addr_v,
+                      t->filter, t->levels, t->rect ? " rect" : "", t->cube ? " cube" : "",
+                      u0, v0, u1, v1);
+    }
+    fprintf(stderr, "%s\n", line);
+}
+
 static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     const Nv2aRenderState *rs = b->state;
@@ -2207,6 +2374,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     PsVariant *psv;
     float bf[4];
     int st, mode, cull = 0;
+    uint32_t edge = 0;
 
     if (!b->count || !ensure_device() || (b->program && !s_vs_cur))
         return;
@@ -2243,18 +2411,22 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         unpack(rc->final_c1, cb.fc1);
         unpack(b->fog_color, cb.fogc);
         for (st = 0; st < 4; st++)
-            bind_stage(st, b->stages[st], rt, 0, srv, srv + 4, &smp[st], cb.st[st]);
+            if (bind_stage(st, b->stages[st], rt, 0, srv, srv + 4, &smp[st], cb.st[st]))
+                edge |= 1u << st;
     } else {
         for (st = 0; st < 4; st++)
             smp[st] = s_samp_linear;
         cb.st[0][0] = cb.st[0][1] = 1.0f;
         if (mode == 1) {
-            bind_stage(0, b->texture, rt, 1, srv, srv + 4, &smp[0], cb.st[0]);
+            edge = bind_stage(0, b->texture, rt, 1, srv, srv + 4, &smp[0], cb.st[0]) ? 1u : 0u;
             if (!srv[0])
                 mode = 0;          /* undecodable: diffuse, as the CPU path */
         }
     }
     cb.flags[3] = (uint32_t)mode;
+    cb.ext[1] = s_edge_clamp && mode ? edge : 0u;
+    if (s_shot_armed && s_shot_log)
+        draw_log(s, b, mode);
     cb.ext[0] = rs->w_buffer && zb && (rs->depth_test_enable || rs->depth_write) ? 1u : 0u;
     cb.vp[0] = 2.0f / (float)rt->w;
     cb.vp[1] = -2.0f / (float)rt->h;
@@ -2351,10 +2523,15 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 4, smp);
+    if (cb.ext[1])
+        ID3D11DeviceContext_GSSetShader(s_ctx, b->program ? s_gs_cd : s_gs, NULL, 0);
+    ID3D11DeviceContext_GSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
     if (b->program)
         vsh_draw(b->program);
     else
         upload_and_draw(b->vertices, b->count);
+    if (cb.ext[1])
+        ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
     rt->last_frame = s_frame;
 }
 
@@ -2648,9 +2825,17 @@ static void gpu_shot(void)
         trig = getenv("RECOMP_GPU_SHOT");
         if (trig && !*trig)
             trig = NULL;
+        s_shot_log = getenv("RECOMP_GPU_SHOT_LOG") != NULL;
     }
     if (!trig || GetFileAttributesA(trig) == INVALID_FILE_ATTRIBUTES)
         return;
+    if (s_shot_log && !s_shot_armed) {
+        /* Log the next frame's draws, then shoot it. */
+        s_shot_armed = 1;
+        fprintf(stderr, "  [DRAW] ---- frame start\n");
+        return;
+    }
+    s_shot_armed = 0;
     DeleteFileA(trig);
     if (!nv2a_backend_presented(&va, &pitch) || !(rt = rt_find(va)) || !rt->region_w)
         return;
@@ -2728,6 +2913,11 @@ int nv2a_d3d11_install(void)
     }
     if ((e = getenv("RECOMP_GPU_FILTER")) != NULL)
         s_filter_override = (e[0] == 'p' || e[0] == 'P') ? 1 : (e[0] == 'a' || e[0] == 'A') ? 2 : 0;
+    s_edge_clamp = !((e = getenv("RECOMP_GPU_SPRITE_CLAMP")) != NULL && e[0] == '0');
+    if ((e = getenv("RECOMP_GPU_ANISO")) != NULL) {
+        int v = atoi(e);
+        s_aniso = v < 2 ? 0u : v > 16 ? 16u : (UINT)v;
+    }
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
