@@ -36,9 +36,14 @@ target_include_directories(host_time PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+# recomp_config: the settings file a game's main() turns into the runtime's
+# environment variables (recomp_config.h). Carried by platform.
+add_library(recomp_config STATIC recomp_config.c)
+target_include_directories(recomp_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
 if(WIN32)
     add_library(platform INTERFACE)
-    target_link_libraries(platform INTERFACE host_time)
+    target_link_libraries(platform INTERFACE host_time recomp_config)
     target_include_directories(platform INTERFACE ${XBOXRECOMP_SRC_DIR})
     target_link_libraries(platform INTERFACE recomp_exit_hook)
 else()
@@ -48,7 +53,7 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
     find_package(Threads REQUIRED)
-    target_link_libraries(platform PUBLIC Threads::Threads recomp_exit_hook host_time)
+    target_link_libraries(platform PUBLIC Threads::Threads recomp_exit_hook host_time recomp_config)
     if(NOT APPLE)
         target_link_libraries(platform PUBLIC m)   # feclearexcept etc.; libSystem has them on macOS
     endif()
