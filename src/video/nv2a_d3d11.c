@@ -462,7 +462,13 @@ static ID3D11SamplerState       *s_samp_linear;
 static ID3D11DepthStencilState  *s_ds_off;
 static ID3D11BlendState         *s_bs_opaque;
 static int                       s_failed;
-static uint32_t                  s_scale = 1;
+static uint32_t                  s_scale = 1;      /* RECOMP_GPU_SCALE */
+/* Internal pixels per guest pixel, per axis: s_scale both ways, except in
+ * anamorphic widescreen (RECOMP_VIDEO_WIDESCREEN=1), where the title draws
+ * a 16:9 view into its 4:3 surface and x gets 4/3 more, so the picture
+ * stretched to 16:9 has square pixels. */
+static uint32_t                  s_sx = 1, s_sy = 1;
+static int                       s_wide;            /* present at 16:9 */
 static uint32_t                  s_frame;
 static uint32_t                  s_draw_seq;
 static int                       s_filter_override; /* 0 title, 1 point, 2 aniso */
@@ -816,9 +822,9 @@ static int make_color_tex(uint32_t w, uint32_t h, UINT bind, ID3D11Texture2D **t
 static int rt_create(Rt *rt, uint32_t w, uint32_t h)
 {
     ID3D11Texture2D *draw;
-    if (!make_color_tex(w * s_scale, h * s_scale,
+    if (!make_color_tex(w * s_sx, h * s_sy,
                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &rt->tex)
-        || (s_msaa > 1 && !make_color_tex_ms(w * s_scale, h * s_scale,
+        || (s_msaa > 1 && !make_color_tex_ms(w * s_sx, h * s_sy,
                                              D3D11_BIND_RENDER_TARGET, s_msaa, &rt->ms)))
         return 0;
     draw = rt->ms ? rt->ms : rt->tex;
@@ -878,14 +884,14 @@ static Rt *rt_get(const Nv2aSurface *s)
             return NULL;
         }
         box.left = 0; box.top = 0; box.front = 0;
-        box.right = old.w * s_scale; box.bottom = old.h * s_scale; box.back = 1;
+        box.right = old.w * s_sx; box.bottom = old.h * s_sy; box.back = 1;
         rt_resolve(&old);
         ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)rt->tex, 0, 0, 0, 0,
                                                   (ID3D11Resource *)old.tex, 0, &box);
         /* A multisampled copy takes the whole texture: draw the old pixels
          * into the new one instead (their samples become one colour). */
         if (rt->ms)
-            blit_into(rt, old.w * s_scale, old.h * s_scale);
+            blit_into(rt, old.w * s_sx, old.h * s_sy);
         rt->va = old.va;
         rt->region_w = old.region_w; rt->region_h = old.region_h;
         rt->mem_hash = old.mem_hash;
@@ -1455,7 +1461,7 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
         out[2] = 1.0f;
         if (src == bound) {
             if (!src->copy) {
-                if (!make_color_tex(src->w * s_scale, src->h * s_scale,
+                if (!make_color_tex(src->w * s_sx, src->h * s_sy,
                                     D3D11_BIND_SHADER_RESOURCE, &src->copy)
                     || FAILED(ID3D11Device_CreateShaderResourceView(
                            s_dev, (ID3D11Resource *)src->copy, NULL, &src->copy_srv))) {
@@ -1479,8 +1485,8 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
             rt_resolve(src);
             srv2d[st] = src->srv;
         }
-        tsz[0] = (float)(src->w * s_scale);
-        tsz[1] = (float)(src->h * s_scale);
+        tsz[0] = (float)(src->w * s_sx);
+        tsz[1] = (float)(src->h * s_sy);
         *samp = texture_sampler(t, 0);
         return 1;
     }
@@ -1515,14 +1521,14 @@ static void set_target(Rt *rt, Zb *zb, uint32_t sx, uint32_t sy, uint32_t sw, ui
 
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &rt->rtv, zb ? zb->dsv : NULL);
     vp.TopLeftX = 0; vp.TopLeftY = 0;
-    vp.Width = (float)(rt->w * s_scale);
-    vp.Height = (float)(rt->h * s_scale);
+    vp.Width = (float)(rt->w * s_sx);
+    vp.Height = (float)(rt->h * s_sy);
     vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
     ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
-    sc.left = (LONG)(sx * s_scale);
-    sc.top = (LONG)(sy * s_scale);
-    sc.right = (LONG)((sx + sw) * s_scale);
-    sc.bottom = (LONG)((sy + sh) * s_scale);
+    sc.left = (LONG)(sx * s_sx);
+    sc.top = (LONG)(sy * s_sy);
+    sc.right = (LONG)((sx + sw) * s_sx);
+    sc.bottom = (LONG)((sy + sh) * s_sy);
     ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
 }
 
@@ -1893,7 +1899,7 @@ static void ps_check(PsVariant *v, const Rt *rt, const Nv2aBatch *b)
     static ID3D11RenderTargetView *rtv[2];
     static uint32_t cw, ch;
     static const float sentinel[4] = { -7.0f, -7.0f, -7.0f, -7.0f };
-    uint32_t w = rt->w * s_scale, h = rt->h * s_scale, x, y, bad = 0, written = 0, k;
+    uint32_t w = rt->w * s_sx, h = rt->h * s_sy, x, y, bad = 0, written = 0, k;
     D3D11_MAPPED_SUBRESOURCE ma, mb;
     float worst = 0.0f;
     int i;
@@ -2566,7 +2572,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         return;
     s_draw_seq++;
     if (rs->zeta_va)
-        zb = zb_get(rs->zeta_va, rt->w * s_scale, rt->h * s_scale);
+        zb = zb_get(rs->zeta_va, rt->w * s_sx, rt->h * s_sy);
 
     memset(&cb, 0, sizeof cb);
     mode = b->combiner ? 2 : (b->texture ? 1 : 0);
@@ -2981,7 +2987,7 @@ static void blit_into(Rt *rt, uint32_t w, uint32_t h)
 {
     static const float zero[4] = {0, 0, 0, 0};
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rt->rtv, zero);
-    full_pass(rt->rtv, (float)(rt->w * s_scale), (float)(rt->h * s_scale),
+    full_pass(rt->rtv, (float)(rt->w * s_sx), (float)(rt->h * s_sy),
               (LONG)w, (LONG)h, s_ps_blit, rt->srv);
     rt->dirty = 1;
 }
@@ -3045,7 +3051,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         }
     }
     if ((flags & 0x3) && rs->zeta_va) {
-        Zb *zb = zb_get(rs->zeta_va, rt->w * s_scale, rt->h * s_scale);
+        Zb *zb = zb_get(rs->zeta_va, rt->w * s_sx, rt->h * s_sy);
         if (zb) {
             UINT cf = ((flags & 1) ? D3D11_CLEAR_DEPTH : 0)
                     | ((flags & 2) ? D3D11_CLEAR_STENCIL : 0);
@@ -3171,19 +3177,19 @@ static void present(void)
     if (nv2a_backend_presented(&va, &pitch) && (rt = rt_find(va)) && rt->region_w) {
         rt_resolve(rt);
         src = rt->srv;
-        tw = rt->w * s_scale;
-        th = rt->h * s_scale;
+        tw = rt->w * s_sx;
+        th = rt->h * s_sy;
         if (s_post_aa == POST_SMAA && post_target(tw, th)) {
-            if (smaa_run(rt->srv, tw, th, (LONG)(rt->region_w * s_scale),
-                         (LONG)(rt->region_h * s_scale)))
+            if (smaa_run(rt->srv, tw, th, (LONG)(rt->region_w * s_sx),
+                         (LONG)(rt->region_h * s_sy)))
                 src = s_post_srv;
         } else if (s_post_aa == POST_EDGE && post_target(tw, th)) {
             a[0] = 1.0f / (float)tw; a[1] = 1.0f / (float)th;
             a[2] = (float)(tw - 1); a[3] = (float)(th - 1);
             b[0] = 0.05f; b[1] = 0.125f; b[2] = b[3] = 0.0f;
             misc_cb2(a, b);
-            full_pass(s_post_rtv, (float)tw, (float)th, (LONG)(rt->region_w * s_scale),
-                      (LONG)(rt->region_h * s_scale), s_ps_edge, rt->srv);
+            full_pass(s_post_rtv, (float)tw, (float)th, (LONG)(rt->region_w * s_sx),
+                      (LONG)(rt->region_h * s_sy), s_ps_edge, rt->srv);
             src = s_post_srv;
         }
     } else {
@@ -3193,9 +3199,10 @@ static void present(void)
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_back_rtv, black);
     if (rt) {
         /* The frame's logical shape (the anti-aliased surface is 2x in each
-         * scaled direction), fitted and centred. */
-        lw = (float)rt->region_w / (float)rt->aa_sx;
+         * scaled direction), fitted and centred; 16:9 when the title was
+         * told the TV is widescreen (it then draws anamorphic). */
         lh = (float)rt->region_h / (float)rt->aa_sy;
+        lw = s_wide ? lh * (16.0f / 9.0f) : (float)rt->region_w / (float)rt->aa_sx;
         k = (float)s_bw / lw < (float)s_bh / lh ? (float)s_bw / lw : (float)s_bh / lh;
         vp.Width = lw * k;
         vp.Height = lh * k;
@@ -3207,8 +3214,8 @@ static void present(void)
         a[0] = (float)rt->region_w / (float)rt->w;
         a[1] = (float)rt->region_h / (float)rt->h;
         a[2] = a[3] = 0.0f;
-        b[0] = (float)(rt->region_w * s_scale) / vp.Width;
-        b[1] = (float)(rt->region_h * s_scale) / vp.Height;
+        b[0] = (float)(rt->region_w * s_sx) / vp.Width;
+        b[1] = (float)(rt->region_h * s_sy) / vp.Height;
         b[2] = 1.0f / (float)tw;
         b[3] = 1.0f / (float)th;
         misc_cb2(a, b);
@@ -3250,13 +3257,13 @@ static void be_present_sync(void)
     if (!wanted || !s_dev || !nv2a_backend_presented(&va, &pitch)
         || !(rt = rt_find(va)) || rt->swizzled || !pitch)
         return;
-    if (!staging || sw != rt->w * s_scale || shh != rt->h * s_scale) {
+    if (!staging || sw != rt->w * s_sx || shh != rt->h * s_sy) {
         D3D11_TEXTURE2D_DESC td;
         if (staging)
             ID3D11Texture2D_Release(staging);
         staging = NULL;
         memset(&td, 0, sizeof td);
-        td.Width = rt->w * s_scale; td.Height = rt->h * s_scale;
+        td.Width = rt->w * s_sx; td.Height = rt->h * s_sy;
         td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         td.SampleDesc.Count = 1;
@@ -3274,17 +3281,17 @@ static void be_present_sync(void)
     mem = (uint8_t *)xbox_GetMemoryOffset() + va;
     for (y = 0; y < rt->region_h; y++) {
         const uint32_t *src = (const uint32_t *)((const uint8_t *)ms.pData
-                                                 + (size_t)y * s_scale * ms.RowPitch);
+                                                 + (size_t)y * s_sy * ms.RowPitch);
         uint8_t *dst = mem + (size_t)y * pitch;
         if (rt->bpp == 4) {
-            if (s_scale == 1)
+            if (s_sx == 1)
                 memcpy(dst, src, (size_t)rt->region_w * 4);
             else
                 for (x = 0; x < rt->region_w; x++)
-                    ((uint32_t *)dst)[x] = src[x * s_scale];
+                    ((uint32_t *)dst)[x] = src[x * s_sx];
         } else if (rt->bpp == 2) {
             for (x = 0; x < rt->region_w; x++) {
-                uint32_t p = src[x * s_scale];
+                uint32_t p = src[x * s_sx];
                 ((uint16_t *)dst)[x] = (uint16_t)(((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0)
                                                 | ((p >> 3) & 0x001F));
             }
@@ -3329,10 +3336,10 @@ static void gpu_shot(void)
     DeleteFileA(trig);
     if (!nv2a_backend_presented(&va, &pitch) || !(rt = rt_find(va)) || !rt->region_w)
         return;
-    w = rt->region_w * s_scale;
-    h = rt->region_h * s_scale;
+    w = rt->region_w * s_sx;
+    h = rt->region_h * s_sy;
     memset(&td, 0, sizeof td);
-    td.Width = rt->w * s_scale; td.Height = rt->h * s_scale;
+    td.Width = rt->w * s_sx; td.Height = rt->h * s_sy;
     td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
@@ -3407,6 +3414,9 @@ int nv2a_d3d11_install(void)
         int v = atoi(e);
         s_scale = v < 1 ? 1u : v > 8 ? 8u : (uint32_t)v;
     }
+    s_wide = (e = getenv("RECOMP_VIDEO_WIDESCREEN")) != NULL && strcmp(e, "1") == 0;
+    s_sy = s_scale;
+    s_sx = s_wide ? (4u * s_scale + 1u) / 3u : s_scale;    /* nearest to 4/3 */
     if ((e = getenv("RECOMP_GPU_FILTER")) != NULL)
         s_filter_override = (e[0] == 'p' || e[0] == 'P') ? 1 : (e[0] == 'a' || e[0] == 'A') ? 2 : 0;
     s_edge_clamp = !((e = getenv("RECOMP_GPU_SPRITE_CLAMP")) != NULL && e[0] == '0');
@@ -3430,8 +3440,8 @@ int nv2a_d3d11_install(void)
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
     nv2a_backend_register_with_present_sync(&s_backend, be_present_sync);
-    fprintf(stderr, "  [GPU-D3D11] NV2A back end registered (scale %ux, AA %s%ux%s)\n",
-            s_scale, "MSAA ", s_msaa, s_post_aa == POST_SMAA ? " + SMAA"
+    fprintf(stderr, "  [GPU-D3D11] NV2A back end registered (scale %ux%u%s, AA MSAA %ux%s)\n",
+            s_sx, s_sy, s_wide ? " anamorphic 16:9" : "", s_msaa, s_post_aa == POST_SMAA ? " + SMAA"
                                       : s_post_aa ? " + edge smoothing" : "");
     return 1;
 }
