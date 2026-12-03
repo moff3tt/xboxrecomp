@@ -15,24 +15,55 @@
 /* _aligned_malloc/_aligned_free; POSIX gets them from win32_compat.h */
 #include <malloc.h>
 #endif
+#include <stdlib.h>   /* getenv: RECOMP_GUEST_READONLY */
 
 /* ============================================================================
  * Helper: Xbox protect flags → Win32 protect flags
  * ============================================================================ */
 
-static DWORD xbox_protect_to_win32(ULONG xbox_protect)
+/* Whether a guest "read-only" protection is applied to the host pages as
+ * read-only. Off by default: see xbox_GuestProtectToHost. */
+static int guest_readonly_enforced(void)
 {
-    /* Xbox uses the same PAGE_* constants as Windows NT */
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GUEST_READONLY");
+        on = e && atoi(e) != 0;
+    }
+    return on;
+}
+
+/* Xbox protection constants -> the protection the host pages get.
+ *
+ * Xbox uses the same PAGE_* constants as Windows NT, but on the console a
+ * read-only page evidently does not stop the title writing it -- titles run
+ * in ring 0, and the case below runs on hardware -- and titles rely on that,
+ * knowingly or not. Jet Set Radio Future marks a 280 KB heap block PAGE_READONLY with
+ * NtProtectVirtualMemory (toggling it writable around its own stores), and
+ * XAPI's heap later writes its bookkeeping into those pages: on the console
+ * that is a store like any other, here it was an access violation the moment
+ * Start was pressed on the title screen. So a guest read-only request leaves
+ * the host pages writable; RECOMP_GUEST_READONLY=1 enforces it again, which
+ * is the way to find out who writes a page a title protected. No-access is
+ * kept: guard pages are how stack growth and overrun checks work. */
+DWORD xbox_GuestProtectToHost(ULONG xbox_protect)
+{
+    int ro = guest_readonly_enforced();
     switch (xbox_protect & 0xFF) {
         case 0x01: return PAGE_NOACCESS;
-        case 0x02: return PAGE_READONLY;
+        case 0x02: return ro ? PAGE_READONLY : PAGE_READWRITE;
         case 0x04: return PAGE_READWRITE;
         case 0x08: return PAGE_WRITECOPY;
         case 0x10: return PAGE_EXECUTE;
-        case 0x20: return PAGE_EXECUTE_READ;
+        case 0x20: return ro ? PAGE_EXECUTE_READ : PAGE_EXECUTE_READWRITE;
         case 0x40: return PAGE_EXECUTE_READWRITE;
         default:   return PAGE_READWRITE;
     }
+}
+
+static DWORD xbox_protect_to_win32(ULONG xbox_protect)
+{
+    return xbox_GuestProtectToHost(xbox_protect);
 }
 
 /* ============================================================================

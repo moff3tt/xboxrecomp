@@ -668,6 +668,9 @@ ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress);
 VOID    __stdcall xbox_MmPersistContiguousMemory(PVOID BaseAddress, ULONG NumberOfBytes, BOOLEAN Persist);
 ULONG   __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress);
 VOID    __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect);
+/* Xbox PAGE_* base protection -> host protection (read-only stays writable
+ * unless RECOMP_GUEST_READONLY=1; see kernel_memory.c). */
+DWORD   xbox_GuestProtectToHost(ULONG XboxProtect);
 ULONG   __stdcall xbox_MmQueryAllocationSize(PVOID BaseAddress);
 PVOID   __stdcall xbox_MmClaimGpuInstanceMemory(ULONG NumberOfBytes, PULONG NumberOfPaddingBytes);
 VOID    __stdcall xbox_MmLockUnlockBufferPages(PVOID BaseAddress, ULONG NumberOfBytes, BOOLEAN UnlockPages);
