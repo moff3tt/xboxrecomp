@@ -75,6 +75,7 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles; 
 | `RECOMP_IRQ_SAFE_FORCE` | off | Forces delivery at a safe point. | `kernel_hal.c` |
 | `RECOMP_IRQ_SAFE_MS=N` | 250 | Milliseconds the gate waits for a safe point. | `kernel_hal.c` |
 | `RECOMP_DPC_ON_RAISE` | on with the gate | `0` stops DPCs running when IRQL is raised. | `kernel_hal.c` |
+| `RECOMP_DPC_TRACE=1` | off | Logs `[DPC]` lines for a DPC that waited in the queue over 15 ms or ran over 5 ms, a timer-thread pass over 8 ms, and a timer-thread sleep that overshot by over 8 ms, in host ms (the clock of the APU's "no frame" lines). | `kernel_bridge.c` |
 | `RECOMP_CPUID_NO_SIMD` | off | Hides SIMD from `cpuid`. | `kernel_hal.c` |
 | `RECOMP_AC97_READY=1` | off | Reports the AC'97 codec ready and routes the APU aperture to the emulated APU. | `xbox_memory_layout.c`, `templates/new-game/src/main.c` |
 | `RECOMP_DSP_ACK=va[,...]` | off | Guest addresses to acknowledge as the DSP's doorbell. | `xbox_memory_layout.c` |
@@ -156,6 +157,7 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 | Variable | Default | What it does | Where |
 |---|---|---|---|
 | `RECOMP_APU_TRACE` | off | Voice statistics and host playback accounting. | `apu_core.c`, `apu_vp.c`, `apu_mmio_hook.c` |
+| `RECOMP_APU_SSL_TICK=0` | on | Stops the periodic SSL (sample-limit) interrupt. XDK 5849 DirectSound needs it to finish initialising; older DirectSound (JSRF) uses SSL as a DSP watchdog and resets both DSPs, with a 10 ms stall, every time it fires. | `apu_core.c` |
 | `RECOMP_AUDIO_HOST` | off | Host playback accounting without the rest of the trace. | `apu_core.c` |
 | `RECOMP_APU_RING` | off | Ring monitor: finds a streaming writer that falls behind the play cursor. | `apu_vp.c` |
 | `RECOMP_APU_SOLO=<voice>` | off | Mutes every other voice, to find where a sound comes from. | `apu_core.c` |

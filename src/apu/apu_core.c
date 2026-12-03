@@ -1376,12 +1376,23 @@ static void *mcpx_apu_frame_thread(void *arg)
          * routine -- dispatched on that bit, kicking the GP doorbell and
          * reposting front-end commands -- is what lets the rest of
          * DirectSound initialisation finish. Without the tick the title
-         * re-runs the sequencer setup forever and never gets past audio. */
+         * re-runs the sequencer setup forever and never gets past audio.
+         *
+         * RECOMP_APU_SSL_TICK=0 turns it off. Older DirectSound (JSRF, XDK
+         * 4134) programs the same SSL as a DSP watchdog: its DPC resets both
+         * DSPs and stalls 10 ms on every tick, since the stubbed GP DSP never
+         * holds the limit off -- holes in the music every 43 ms, and the
+         * timer thread that runs DPCs and the vblank blocked meanwhile. */
         {
+            static int tick_on = -1;
             uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
             uint32_t ssl = qatomic_read(&d->regs[NV_PAPU_SSL]);
+            if (tick_on < 0) {
+                const char *e = getenv("RECOMP_APU_SSL_TICK");
+                tick_on = !(e && e[0] == '0');
+            }
             d->sample_count += NUM_SAMPLES_PER_FRAME;
-            if (ssl
+            if (ssl && tick_on
                     && d->sample_count >= ssl
                     && (sectl & NV_PAPU_SECTL_XCNTMODE)
                            != NV_PAPU_SECTL_XCNTMODE_OFF) {
