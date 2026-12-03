@@ -30,7 +30,9 @@ typedef enum {
     RECOMP_CFG_INT,     /* whole number within [min, max] */
     RECOMP_CFG_BOOL,    /* on/off, true/false, yes/no, 1/0 -> "1" / "0" */
     RECOMP_CFG_ENUM,    /* one of `choices`: "word=value" pairs */
-    RECOMP_CFG_STRING   /* passed as written */
+    RECOMP_CFG_STRING,  /* passed as written */
+    RECOMP_CFG_INT_AUTO,/* as RECOMP_CFG_INT, or "auto" */
+    RECOMP_CFG_SIZE     /* "WxH" -> "WxH"; "desktop" (or "auto") -> "desktop" */
 } RecompConfigType;
 
 typedef struct {

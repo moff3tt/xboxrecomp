@@ -84,6 +84,7 @@ int nv2a_d3d11_install(void) { return 0; }
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void  xbox_FramebufferWindowSetExternalPresent(int on);
 extern void *xbox_FramebufferWindowHandle(void);
+extern void  xbox_DisplayOutputSize(uint32_t *w, uint32_t *h);
 
 /* ── HLSL ──────────────────────────────────────────────────────────────── */
 
@@ -3162,10 +3163,13 @@ static void present(void)
 
     if (!ensure_chain())
         return;
+    if (IsIconic(s_hwnd))
+        return;                 /* minimised: no client area to fit */
     client_size(&cw, &ch);
-    if (cw != s_bw || ch != s_bh) {
+    if (cw != s_bw || ch != s_bh || !s_back_rtv) {
         ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
-        ID3D11RenderTargetView_Release(s_back_rtv);
+        if (s_back_rtv)
+            ID3D11RenderTargetView_Release(s_back_rtv);
         s_back_rtv = NULL;
         if (FAILED(IDXGISwapChain1_ResizeBuffers(s_chain, 0, cw, ch, DXGI_FORMAT_UNKNOWN,
                                                  s_tear_flags))
@@ -3410,7 +3414,17 @@ int nv2a_d3d11_install(void)
 
     if (!e || _stricmp(e, "d3d11") != 0)
         return 0;
-    if ((e = getenv("RECOMP_GPU_SCALE")) != NULL) {
+    if ((e = getenv("RECOMP_GPU_SCALE")) != NULL && _stricmp(e, "auto") == 0) {
+        /* The smallest whole scale whose height covers the output's
+         * (fb_present.c: the window, or the screen when fullscreen), up to
+         * 4: a 1080-line screen renders 1440 lines and filters them down. */
+        uint32_t ow = 0, oh = 0;
+        xbox_DisplayOutputSize(&ow, &oh);
+        s_scale = (oh + 479u) / 480u;
+        s_scale = s_scale < 1 ? 1u : s_scale > 4 ? 4u : s_scale;
+        fprintf(stderr, "  [GPU-D3D11] resolution scale auto: %u for a %ux%u output\n",
+                s_scale, ow, oh);
+    } else if (e != NULL) {
         int v = atoi(e);
         s_scale = v < 1 ? 1u : v > 8 ? 8u : (uint32_t)v;
     }

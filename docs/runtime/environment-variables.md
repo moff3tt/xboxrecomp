@@ -27,13 +27,17 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | Key | Values | Sets |
 |-----|--------|------|
 | `[graphics] renderer` | `gpu`, `cpu` | `RECOMP_GPU` (`d3d11`, `cpu`) |
-| `[graphics] resolution_scale` | 1-8 | `RECOMP_GPU_SCALE` |
+| `[graphics] resolution_scale` | 1-8, auto | `RECOMP_GPU_SCALE` |
 | `[graphics] anisotropic_filtering` | 0-16 | `RECOMP_GPU_ANISO` |
 | `[graphics] anti_aliasing` | off, smaa, post, msaa2, msaa4, msaa8, msaaN+smaa, msaaN+post | `RECOMP_GPU_AA` |
 | `[graphics] vsync` | on/off | `RECOMP_PRESENT_VSYNC` |
 | `[graphics] texture_pack` | folder (empty: none) | `RECOMP_GPU_TEX_PACK` |
 | `[graphics] texture_dump` | folder (empty: none) | `RECOMP_GPU_TEX_DUMP` |
-| `[display] fullscreen` | on/off | `RECOMP_FULLSCREEN` |
+| `[display] mode` | windowed, borderless, exclusive | `RECOMP_DISPLAY_MODE` |
+| `[display] resolution` | WxH, desktop | `RECOMP_DISPLAY_RESOLUTION` |
+| `[display] refresh_rate` | Hz, 0 = the desktop's | `RECOMP_DISPLAY_REFRESH` |
+| `[display] monitor` | 0 = primary, 1-16 | `RECOMP_DISPLAY_MONITOR` |
+| `[display] fullscreen` | on/off (older; on = borderless) | `RECOMP_FULLSCREEN` |
 | `[display] window_scale` | 1-8 | `RECOMP_WINDOW_SCALE` |
 | `[display] widescreen` | on/off | `RECOMP_VIDEO_WIDESCREEN` |
 | `[input] keyboard` | on/off | `RECOMP_KEYBOARD` |
@@ -152,15 +156,19 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_FB_WINDOW` | off | Opens a window showing the frame buffer. | `fb_present.c`, `fb_present_sdl.c` |
 | `RECOMP_FB_VA=<va>` | follows the draw surface | Pins the window to one guest address. | `fb_present.c` |
 | `RECOMP_FB_WINDOW_DUMP_EVERY=N` | 0 | With `RECOMP_FB_DUMP`: dumps what the window shows every N frames. | `fb_present.c` |
-| `RECOMP_WINDOW_SCALE=1..8` | 2 | Client-area scale. | `fb_present.c`, `fb_present_sdl.c` |
-| `RECOMP_FULLSCREEN` | off | Starts fullscreen (Win32 and SDL presenters). | `fb_present.c`, `fb_present_sdl.c` |
+| `RECOMP_DISPLAY_MODE` | `windowed` | `windowed`; `borderless` (a window covering the monitor at the desktop's mode); `exclusive` (the monitor switches to `RECOMP_DISPLAY_RESOLUTION` while the window is in front, under a borderless window, and back on Alt+Tab or exit). F11 or Alt+Enter toggles between the mode's fullscreen and a window. Windows only. | `fb_present.c` |
+| `RECOMP_DISPLAY_RESOLUTION=WxH` | desktop | Windowed: the client area (shrunk to fit the desktop). Exclusive: the display mode. Ignored by borderless. | `fb_present.c` |
+| `RECOMP_DISPLAY_REFRESH=Hz` | the desktop's | Exclusive: the refresh rate; the driver's choice when that size has no such rate. | `fb_present.c` |
+| `RECOMP_DISPLAY_MONITOR=N` | primary | Opens on the N-th display attached to the desktop, in the order Windows lists them. | `fb_present.c` |
+| `RECOMP_WINDOW_SCALE=1..8` | 2 | Client-area scale, when `RECOMP_DISPLAY_RESOLUTION` is not set. | `fb_present.c`, `fb_present_sdl.c` |
+| `RECOMP_FULLSCREEN` | off | Starts fullscreen (Win32: borderless, as `RECOMP_DISPLAY_MODE=borderless`; also the SDL presenter). | `fb_present.c`, `fb_present_sdl.c` |
 | `RECOMP_HEADLESS` | off | No window and a dummy audio driver. | `fb_present_sdl.c`, `apu_sdl2.c` |
 | `RECOMP_CLOSE_KEEPS_RUNNING=1` | off | Closing the window only closes it instead of exiting the process. | `fb_present.c` |
 | `RECOMP_D3D_PRESENT` | off | Presents through a D3D11 swap chain. | `gpu_present.c` |
 | `RECOMP_PRESENT_VSYNC` | on | `0` turns vsync off. | `gpu_present.c`, `fb_present_sdl.c` |
 | `RECOMP_PRESENT_FILTER` | default | Sampler filter for the D3D11 present. | `gpu_present.c` |
 | `RECOMP_GPU=d3d11` | off | Draws the NV2A pushbuffers on the host GPU (D3D11 back end) instead of the CPU rasteriser, presenting into the `RECOMP_FB_WINDOW` window. The game calls `nv2a_d3d11_install()`. | `nv2a_d3d11.c` |
-| `RECOMP_GPU_SCALE=1..8` | 1 | Internal resolution multiplier for the D3D11 back end. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_SCALE=1..8` | 1 | Internal resolution multiplier for the D3D11 back end. `auto`: the smallest that covers the output's height (the window, or the screen or display mode when fullscreen), up to 4; chosen once at start-up. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_FILTER=point\|aniso` | the title's | Overrides texture filtering in the D3D11 back end for every texture, 2D art included. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_AA=<mode>` | off | Anti-aliasing in the D3D11 back end. `msaa2`/`msaa4`/`msaa8`: every render target and depth buffer is multisampled, and resolved when something reads it (a texture stage, the present, a readback); falls back to fewer samples where the card lacks them. `smaa`: SMAA 1x (high preset, `src/video/smaa/`, MIT) on the presented image at the internal resolution, before it is scaled to the window. `post`: a lighter edge pass of our own (Sobel direction, blends along clean edges only). `msaa4+smaa` combines MSAA with SMAA. Alpha-tested cut-outs (fences, foliage) get no MSAA; `smaa`/`post` help there. The present itself is a box-filtered downsample whatever the mode, so high `RECOMP_GPU_SCALE` supersamples. Settings file: `[graphics] anti_aliasing`. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_ANISO=<n>` | 16 | Anisotropic filtering (2-16; 0 off) for the textures the title mipmaps with a linear minify filter, which are 3D surfaces. 2D art has no mips and keeps the title's filter. The title's mip LOD bias (`SET_TEXTURE_FILTER`) applies either way. | `nv2a_d3d11.c` |

@@ -29,6 +29,10 @@ static int cfg_setenv(const char *name, const char *value)
 /* ── Standard keys ─────────────────────────────────────────────────────── */
 
 static const char *const k_renderer[] = { "gpu=d3d11", "d3d11=d3d11", "cpu=cpu", NULL };
+static const char *const k_display_mode[] = {
+    "windowed=windowed", "window=windowed", "borderless=borderless",
+    "fullscreen=borderless", "exclusive=exclusive", NULL
+};
 static const char *const k_aa[] = {
     "off=off", "none=off", "smaa=smaa", "post=post",
     "msaa2=msaa2", "msaa4=msaa4", "msaa8=msaa8",
@@ -38,12 +42,16 @@ static const char *const k_aa[] = {
 
 const RecompConfigKey recomp_config_std_keys[] = {
     { "graphics", "renderer",              "RECOMP_GPU",           RECOMP_CFG_ENUM, 0, 0,  k_renderer },
-    { "graphics", "resolution_scale",      "RECOMP_GPU_SCALE",     RECOMP_CFG_INT,  1, 8,  NULL },
+    { "graphics", "resolution_scale",      "RECOMP_GPU_SCALE",     RECOMP_CFG_INT_AUTO, 1, 8, NULL },
     { "graphics", "anisotropic_filtering", "RECOMP_GPU_ANISO",     RECOMP_CFG_INT,  0, 16, NULL },
     { "graphics", "anti_aliasing",         "RECOMP_GPU_AA",        RECOMP_CFG_ENUM, 0, 0,  k_aa },
     { "graphics", "vsync",                 "RECOMP_PRESENT_VSYNC", RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "graphics", "texture_pack",          "RECOMP_GPU_TEX_PACK",  RECOMP_CFG_STRING, 0, 0, NULL },
     { "graphics", "texture_dump",          "RECOMP_GPU_TEX_DUMP",  RECOMP_CFG_STRING, 0, 0, NULL },
+    { "display",  "mode",                  "RECOMP_DISPLAY_MODE",  RECOMP_CFG_ENUM, 0, 0,  k_display_mode },
+    { "display",  "resolution",            "RECOMP_DISPLAY_RESOLUTION", RECOMP_CFG_SIZE, 0, 0, NULL },
+    { "display",  "refresh_rate",          "RECOMP_DISPLAY_REFRESH", RECOMP_CFG_INT, 0, 1000, NULL },
+    { "display",  "monitor",               "RECOMP_DISPLAY_MONITOR", RECOMP_CFG_INT, 0, 16, NULL },
     { "display",  "fullscreen",            "RECOMP_FULLSCREEN",    RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "display",  "window_scale",          "RECOMP_WINDOW_SCALE",  RECOMP_CFG_INT,  1, 8,  NULL },
     { "display",  "widescreen",            "RECOMP_VIDEO_WIDESCREEN", RECOMP_CFG_BOOL, 0, 0, NULL },
@@ -97,6 +105,24 @@ static void apply(const char *file, int line, const char *name, const char *valu
 static const char *convert(const RecompConfigKey *k, const char *v, char *buf, size_t cap)
 {
     switch (k->type) {
+    case RECOMP_CFG_SIZE: {
+        char *end;
+        long w, h;
+        if (!cfg_stricmp(v, "desktop") || !cfg_stricmp(v, "auto"))
+            return "desktop";
+        w = strtol(v, &end, 10);
+        if (end == v || (*end != 'x' && *end != 'X' && *end != '*'))
+            return NULL;
+        h = strtol(end + 1, &end, 10);
+        if (*end || w < 320 || h < 240 || w > 16384 || h > 16384)
+            return NULL;
+        snprintf(buf, cap, "%ldx%ld", w, h);
+        return buf;
+    }
+    case RECOMP_CFG_INT_AUTO:
+        if (!cfg_stricmp(v, "auto"))
+            return "auto";
+        /* fall through */
     case RECOMP_CFG_INT: {
         char *end;
         long n = strtol(v, &end, 10);
