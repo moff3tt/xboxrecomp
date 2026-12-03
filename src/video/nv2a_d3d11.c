@@ -14,6 +14,8 @@
  *     combiners from a constant buffer -- a port of nv2a_combiner.c, rule
  *     for rule -- with the four texture stages fetched by their
  *     SHADER_STAGE_PROGRAM modes as the CPU path's rc_stage_fetch does.
+ *     Each combiner setup also gets that shader specialised to it, compiled
+ *     in the background (ps_for); the uber shader draws until it is ready.
  *   - Textures are decoded with nv2a_backend_decode_texture and cached by
  *     their programmed shape; the guest bytes are hashed at most once a frame
  *     to see whether the title changed them. A texture at the address of a
@@ -32,6 +34,8 @@
  *   RECOMP_GPU_READBACK=1   copy every presented frame back to guest memory
  *                           (on by itself when RECOMP_FB_DUMP[_FLIPS] is set,
  *                           so frame dumps keep working)
+ *   RECOMP_GPU_UBERSHADER=1 no specialised pixel shaders (see ps_for for
+ *                           RECOMP_GPU_SHADER_SYNC/_CACHE/_LOG/_CHECK)
  *   RECOMP_GPU_DEBUG=1      D3D11 debug layer
  *   RECOMP_PRESENT_VSYNC=1  wait for vblank in Present (default off: the
  *                           executor's flip hold already paces the title)
@@ -89,6 +93,25 @@ static const char s_hlsl[] =
 "TextureCube C2 : register(t6); TextureCube C3 : register(t7);\n"
 "SamplerState S0 : register(s0); SamplerState S1 : register(s1);\n"
 "SamplerState S2 : register(s2); SamplerState S3 : register(s3);\n"
+/* What the pixel shader branches on. The uber shader reads it from the
+ * constant buffer; a specialised variant (ps_for) is this same source
+ * behind a header that defines SPEC and binds every K_ to a literal, so the
+ * compiler folds the branches away and R[] lives in registers. */
+"#ifndef SPEC\n"
+"#define K_MODE   g_flags.w\n"
+"#define K_FIN0   g_fin.x\n"
+"#define K_FIN1   g_fin.y\n"
+"#define K_HASFIN g_fin.z\n"
+"#define K_MUX    (g_flags.x & 1)\n"
+"#define K_T0A    g_flags.y\n"
+"#define K_CLIP   g_flags.z\n"
+"#define K_PROG   g_alpha.w\n"
+"#define K_ATEST  g_alpha.x\n"
+"#define K_AFUNC  g_alpha.y\n"
+"#define K_TEX(st)  (g_st[st].z > 0)\n"
+"#define K_CUBE(st) (g_st[st].w > 0)\n"
+"#define RC_STAGES [loop] for (uint s = 0; s < g_fin.w; s++) rc_stage(g_rc[s], g_c0[s], g_c1[s]);\n"
+"#endif\n"
 "struct VI { float4 pos : POSITION; float4 diff : DIFFUSE; float2 uv : UV;\n"
 "  float4 d0 : D0; float4 d1 : D1; float4 t0 : TC0; float4 t1 : TC1;\n"
 "  float4 t2 : TC2; float4 t3 : TC3; float fog : FOG; };\n"
@@ -148,16 +171,10 @@ static const char s_hlsl[] =
 "  if (m == 0x30) return x * 0.5;\n"
 "  return x;\n"
 "}\n"
-"float4 combine(float4 v0, float4 v1, float fog, float4 t[4]) {\n"
-"  [unroll] for (uint k = 0; k < 16; k++) R[k] = 0;\n"
-"  R[3] = float4(g_fogc.rgb, fog); R[4] = v0; R[5] = v1;\n"
-"  R[8] = t[0]; R[9] = t[1]; R[10] = t[2]; R[11] = t[3];\n"
-"  R[12].a = g_flags.y ? t[0].a : 1.0;\n"
-"  [loop] for (uint s = 0; s < g_fin.w; s++) {\n"
-"    uint4 w = g_rc[s];\n"
+"void rc_stage(uint4 w, float4 c0, float4 c1) {\n"
 "    uint fl = w.z >> 12, afl = w.w >> 12;\n"
-"    R[1] = g_c0[s]; R[2] = g_c1[s];\n"
-"    bool mux = (g_flags.x & 1) ? R[12].a >= 0.5 : (((int)(R[12].a * 255.0)) & 1) != 0;\n"
+"    R[1] = c0; R[2] = c1;\n"
+"    bool mux = K_MUX ? R[12].a >= 0.5 : (((int)(R[12].a * 255.0)) & 1) != 0;\n"
 "    float3 A = rd_rgb(w.x >> 24), B = rd_rgb(w.x >> 16), C = rd_rgb(w.x >> 8), D = rd_rgb(w.x);\n"
 "    float aA = rd_a(w.y >> 24), aB = rd_a(w.y >> 16), aC = rd_a(w.y >> 8), aD = rd_a(w.y);\n"
 "    float3 pab = (fl & 2) ? dot(A, B).xxx : A * B;\n"
@@ -181,10 +198,16 @@ static const char s_hlsl[] =
 "    o = w.w & 15;        if (o) R[o].a = acd;\n"
 "    o = (w.w >> 8) & 15; if (o) R[o].a = ams;\n"
 "    R[0] = 0;\n"
-"  }\n"
+"}\n"
+"float4 combine(float4 v0, float4 v1, float fog, float4 t[4]) {\n"
+"  [unroll] for (uint k = 0; k < 16; k++) R[k] = 0;\n"
+"  R[3] = float4(g_fogc.rgb, fog); R[4] = v0; R[5] = v1;\n"
+"  R[8] = t[0]; R[9] = t[1]; R[10] = t[2]; R[11] = t[3];\n"
+"  R[12].a = K_T0A ? t[0].a : 1.0;\n"
+"  RC_STAGES\n"
 "  float4 r;\n"
-"  if (g_fin.z) {\n"
-"    uint f0 = g_fin.x, f1 = g_fin.y, ff = f1 & 255;\n"
+"  if (K_HASFIN) {\n"
+"    uint f0 = K_FIN0, f1 = K_FIN1, ff = f1 & 255;\n"
 "    R[1] = g_fc0; R[2] = g_fc1;\n"
 "    float3 a = (ff & 0x40) ? 1.0 - R[5].rgb : R[5].rgb;\n"
 "    float3 b = (ff & 0x20) ? 1.0 - R[12].rgb : R[12].rgb;\n"
@@ -200,12 +223,12 @@ static const char s_hlsl[] =
 "}\n"
 "float4 ps(PI i) : SV_Target {\n"
 "  float4 o;\n"
-"  if (g_flags.w == 2) {\n"
+"  if (K_MODE == 2) {\n"
 "    float4 tc[4] = { i.t0, i.t1, i.t2, i.t3 };\n"
 "    float4 t[4];\n"
 "    bool kill = false;\n"
 "    [unroll] for (uint st = 0; st < 4; st++) {\n"
-"      uint mode = (g_alpha.w >> (st * 5)) & 31;\n"
+"      uint mode = (K_PROG >> (st * 5)) & 31;\n"
 "      float4 c = tc[st];\n"
 "      float q = c.w != 0.0 ? c.w : 1.0;\n"
 "      float2 uv = (mode == 3 ? c.xy : c.xy / q) * g_st[st].xy;\n"
@@ -214,12 +237,12 @@ static const char s_hlsl[] =
 "      float4 r = 0;\n"
 "      if (mode == 0) r = float4(0, 0, 0, 1);\n"
 "      else if (mode == 1 || mode == 2 || mode == 3) {\n"
-"        if (mode == 3 && g_st[st].w > 0) r = sampc(st, c.xyz, dgx, dgy);\n"
-"        else r = g_st[st].z > 0 ? samp(st, uv, gx, gy) : 1.0;\n"
+"        if (mode == 3 && K_CUBE(st)) r = sampc(st, c.xyz, dgx, dgy);\n"
+"        else r = K_TEX(st) ? samp(st, uv, gx, gy) : 1.0;\n"
 "      } else if (mode == 4) r = saturate(c);\n"
 "      else if (mode == 5) {\n"
 "        [unroll] for (uint j = 0; j < 4; j++) {\n"
-"          bool ge = ((g_flags.z >> (st * 4 + j)) & 1) != 0;\n"
+"          bool ge = ((K_CLIP >> (st * 4 + j)) & 1) != 0;\n"
 "          if (ge ? c[j] >= 0.0 : c[j] < 0.0) kill = true;\n"
 "        }\n"
 "      }\n"
@@ -227,13 +250,13 @@ static const char s_hlsl[] =
 "    }\n"
 "    if (kill) discard;\n"
 "    o = combine(i.c0, i.c1, i.fog, t);\n"
-"  } else if (g_flags.w == 1) {\n"
+"  } else if (K_MODE == 1) {\n"
 "    o = i.c0 * T0.Sample(S0, i.t0.xy * g_st[0].xy);\n"
 "  } else {\n"
 "    o = i.c0;\n"
 "  }\n"
-"  if (g_alpha.x) {\n"
-"    int v = (int)(o.a * 255.0 + 0.5), r = (int)g_alpha.z; uint f = g_alpha.y; bool ok;\n"
+"  if (K_ATEST) {\n"
+"    int v = (int)(o.a * 255.0 + 0.5), r = (int)g_alpha.z; uint f = K_AFUNC; bool ok;\n"
 "    if (f == 0) ok = false; else if (f == 1) ok = v < r; else if (f == 2) ok = v == r;\n"
 "    else if (f == 3) ok = v <= r; else if (f == 4) ok = v > r; else if (f == 5) ok = v != r;\n"
 "    else if (f == 6) ok = v >= r; else ok = true;\n"
@@ -302,10 +325,11 @@ static void d3d_log(const char *what, HRESULT hr)
     fprintf(stderr, "  [GPU-D3D11] %s failed (0x%08lX)\n", what, (unsigned long)hr);
 }
 
-static ID3DBlob *compile(const char *entry, const char *target)
+static ID3DBlob *compile_src(const char *src, size_t len, const char *entry,
+                             const char *target)
 {
     ID3DBlob *code = NULL, *err = NULL;
-    HRESULT hr = D3DCompile(s_hlsl, sizeof s_hlsl - 1, "nv2a_d3d11", NULL, NULL,
+    HRESULT hr = D3DCompile(src, len, "nv2a_d3d11", NULL, NULL,
                             entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                             &code, &err);
     if (FAILED(hr)) {
@@ -316,6 +340,11 @@ static ID3DBlob *compile(const char *entry, const char *target)
     }
     if (err) ID3D10Blob_Release(err);
     return code;
+}
+
+static ID3DBlob *compile(const char *entry, const char *target)
+{
+    return compile_src(s_hlsl, sizeof s_hlsl - 1, entry, target);
 }
 
 static int make_vs(const char *entry, ID3D11VertexShader **out, ID3DBlob **keep)
@@ -355,6 +384,8 @@ static int make_buffer(UINT bytes, UINT bind, ID3D11Buffer **out)
     d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     return SUCCEEDED(ID3D11Device_CreateBuffer(s_dev, &d, NULL, out));
 }
+
+static void ps_variants_init(void);
 
 static int ensure_device(void)
 {
@@ -449,6 +480,7 @@ static int ensure_device(void)
             || FAILED(ID3D11Device_CreateBlendState(s_dev, &bd, &s_bs_opaque)))
             return 0;
     }
+    ps_variants_init();
     s_failed = 0;
     fprintf(stderr, "  [GPU-D3D11] device ready (internal scale %ux)\n", s_scale);
     return 1;
@@ -1178,6 +1210,405 @@ static void upload_and_draw(const Nv2aVertex *v, uint32_t count)
     }
 }
 
+/* ── Specialised pixel shaders ─────────────────────────────────────────────
+ *
+ * The uber shader decodes the combiner words per pixel, through an
+ * indexable register file the GPU keeps in local memory: at 2x scale and up
+ * it saturates the GPU. Each distinct combiner setup gets its own pixel
+ * shader instead -- the same HLSL with the K_ macros bound to literals (see
+ * the top of s_hlsl), ~20-100 instructions where the uber shader has ~1200.
+ *
+ * Variants are compiled on a background thread; until one is ready its draws
+ * use the uber shader, which gives the same pixels, so a new setup never
+ * stalls a frame. Compiled code can be kept on disk across runs.
+ *
+ *   RECOMP_GPU_UBERSHADER=1         uber shader only
+ *   RECOMP_GPU_SHADER_SYNC=1        compile on the draw (deterministic frames)
+ *   RECOMP_GPU_SHADER_CACHE=<dir>   keep compiled variants in <dir>
+ *   RECOMP_GPU_SHADER_LOG=1         log each new variant
+ *   RECOMP_GPU_SHADER_CHECK=1       draw each variant's first batches with
+ *                                   both shaders and log any pixel that differs
+ */
+
+/* What the specialised shader is compiled from: every field the HLSL reads
+ * through a K_ macro, derived from the Draw cbuffer so the two can't drift. */
+typedef struct {
+    uint32_t misc;          /* mode, alpha test, stage count, flags, tex/cube masks */
+    uint32_t clip, prog, fin0, fin1;
+    uint32_t rc[8][4];
+} PsKey;
+
+#define PS_SLOTS 4096u
+#define PS_CACHE_VERSION 1u     /* bump when ps_header or PsKey changes */
+
+enum { PS_EMPTY, PS_PENDING, PS_READY, PS_FAILED };
+
+typedef struct {
+    PsKey key;
+    uint64_t hash;
+    volatile LONG state;
+    ID3D11PixelShader *ps;
+    uint32_t checks, checked_px;   /* RECOMP_GPU_SHADER_CHECK draws, pixels */
+} PsVariant;
+
+static PsVariant          s_psv[PS_SLOTS];
+static int                s_psv_mode;        /* 0 uber only, 1 background, 2 on the draw */
+static int                s_psv_log;
+static int                s_psv_check;
+static char               s_psv_dir[MAX_PATH];
+static uint64_t           s_hlsl_hash;
+static volatile LONG      s_psv_built, s_psv_loaded, s_psv_failed;
+static CRITICAL_SECTION   s_psq_lock;
+static CONDITION_VARIABLE s_psq_cv;
+static uint32_t           s_psq[PS_SLOTS];   /* each slot is queued at most once */
+static uint32_t           s_psq_head, s_psq_tail;
+static HANDLE             s_psq_thread;
+
+static void ps_key(const DrawCB *cb, PsKey *k)
+{
+    uint32_t mode = cb->flags[3], n, st;
+
+    memset(k, 0, sizeof *k);
+    k->misc = mode;
+    if (cb->alpha[0])
+        k->misc |= 1u << 2 | (cb->alpha[1] & 7u) << 3;
+    if (mode != 2)
+        return;
+    n = cb->fin[3];
+    k->misc |= n << 6 | (cb->fin[2] ? 1u : 0u) << 10 | (cb->flags[0] & 1u) << 11
+             | (cb->flags[1] ? 1u : 0u) << 12;
+    for (st = 0; st < 4; st++) {
+        if (cb->st[st][2] > 0.0f) k->misc |= 1u << (13 + st);
+        if (cb->st[st][3] > 0.0f) k->misc |= 1u << (17 + st);
+    }
+    k->clip = cb->flags[2];
+    k->prog = cb->alpha[3];
+    k->fin0 = cb->fin[0];
+    k->fin1 = cb->fin[1];
+    memcpy(k->rc, cb->rc, n * sizeof k->rc[0]);
+}
+
+/* The header that turns s_hlsl into the variant for `k`. */
+static size_t ps_header(const PsKey *k, char *buf, size_t cap)
+{
+    uint32_t n = (k->misc >> 6) & 15, s;
+    size_t len = (size_t)snprintf(buf, cap,
+        "#define SPEC 1\n"
+        "#define K_MODE   %uu\n#define K_FIN0 0x%08Xu\n#define K_FIN1 0x%08Xu\n"
+        "#define K_HASFIN %uu\n#define K_MUX %uu\n#define K_T0A %uu\n"
+        "#define K_CLIP 0x%08Xu\n#define K_PROG 0x%08Xu\n"
+        "#define K_ATEST  %uu\n#define K_AFUNC %uu\n"
+        "#define K_TEX(st)  (((0x%Xu >> (st)) & 1) != 0)\n"
+        "#define K_CUBE(st) (((0x%Xu >> (st)) & 1) != 0)\n"
+        "#define RC_STAGES",
+        k->misc & 3, k->fin0, k->fin1, (k->misc >> 10) & 1, (k->misc >> 11) & 1,
+        (k->misc >> 12) & 1, k->clip, k->prog, (k->misc >> 2) & 1, (k->misc >> 3) & 7,
+        (k->misc >> 13) & 15, (k->misc >> 17) & 15);
+    for (s = 0; s < n && len < cap; s++)
+        len += (size_t)snprintf(buf + len, cap - len,
+                                " rc_stage(uint4(0x%08Xu,0x%08Xu,0x%08Xu,0x%08Xu), g_c0[%u], g_c1[%u]);",
+                                k->rc[s][0], k->rc[s][1], k->rc[s][2], k->rc[s][3], s, s);
+    if (len < cap)
+        len += (size_t)snprintf(buf + len, cap - len, "\n");
+    return len < cap ? len : 0;
+}
+
+/* On-disk entry: magic, version, HLSL hash, key, code size, code. */
+typedef struct {
+    uint32_t magic, version;
+    uint64_t hlsl_hash;
+    PsKey key;
+    uint32_t size;
+} PsFileHeader;
+
+#define PS_FILE_MAGIC 0x5032564Eu   /* "NV2P" */
+
+static void ps_path(const PsVariant *v, char *path, size_t cap)
+{
+    snprintf(path, cap, "%s\\%016llx.nv2aps", s_psv_dir,
+             (unsigned long long)(v->hash ^ s_hlsl_hash));
+}
+
+static ID3D11PixelShader *ps_load(const PsVariant *v)
+{
+    char path[MAX_PATH + 32];
+    PsFileHeader h;
+    ID3D11PixelShader *ps = NULL;
+    void *code;
+    FILE *f;
+
+    ps_path(v, path, sizeof path);
+    if (!(f = fopen(path, "rb")))
+        return NULL;
+    if (fread(&h, sizeof h, 1, f) == 1 && h.magic == PS_FILE_MAGIC
+        && h.version == PS_CACHE_VERSION && h.hlsl_hash == s_hlsl_hash
+        && memcmp(&h.key, &v->key, sizeof h.key) == 0 && h.size && h.size < (1u << 20)
+        && (code = malloc(h.size)) != NULL) {
+        if (fread(code, h.size, 1, f) == 1
+            && FAILED(ID3D11Device_CreatePixelShader(s_dev, code, h.size, NULL, &ps)))
+            ps = NULL;
+        free(code);
+    }
+    fclose(f);
+    return ps;
+}
+
+static void ps_store(const PsVariant *v, ID3DBlob *code)
+{
+    char path[MAX_PATH + 32], tmp[MAX_PATH + 48];
+    PsFileHeader h;
+    FILE *f;
+
+    ps_path(v, path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
+    memset(&h, 0, sizeof h);
+    h.magic = PS_FILE_MAGIC;
+    h.version = PS_CACHE_VERSION;
+    h.hlsl_hash = s_hlsl_hash;
+    h.key = v->key;
+    h.size = (uint32_t)ID3D10Blob_GetBufferSize(code);
+    if (!(f = fopen(tmp, "wb")))
+        return;
+    if (fwrite(&h, sizeof h, 1, f) == 1
+        && fwrite(ID3D10Blob_GetBufferPointer(code), h.size, 1, f) == 1) {
+        fclose(f);
+        if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+            DeleteFileA(tmp);
+        return;
+    }
+    fclose(f);
+    DeleteFileA(tmp);
+}
+
+/* Fills in v->ps (or leaves it NULL) and publishes the result. Runs on the
+ * compile thread, or on the draw with RECOMP_GPU_SHADER_SYNC. Device
+ * creation calls are free-threaded in D3D11. */
+static void ps_build(PsVariant *v)
+{
+    static const size_t hlsl_len = sizeof s_hlsl - 1;
+    ID3D11PixelShader *ps = NULL;
+    LARGE_INTEGER t0, t1, fq;
+
+    QueryPerformanceCounter(&t0);
+    if (s_psv_dir[0] && (ps = ps_load(v)) != NULL) {
+        InterlockedIncrement(&s_psv_loaded);
+    } else {
+        char hdr[2048];
+        size_t hl = ps_header(&v->key, hdr, sizeof hdr);
+        char *src = hl ? (char *)malloc(hl + hlsl_len) : NULL;
+        ID3DBlob *code = NULL;
+        if (src) {
+            memcpy(src, hdr, hl);
+            memcpy(src + hl, s_hlsl, hlsl_len);
+            code = compile_src(src, hl + hlsl_len, "ps", "ps_5_0");
+            free(src);
+        }
+        if (code) {
+            if (FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(code),
+                                                      ID3D10Blob_GetBufferSize(code), NULL, &ps)))
+                ps = NULL;
+            else if (s_psv_dir[0])
+                ps_store(v, code);
+            ID3D10Blob_Release(code);
+        }
+        if (ps)
+            InterlockedIncrement(&s_psv_built);
+    }
+    if (!ps)
+        InterlockedIncrement(&s_psv_failed);
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fq);
+    if (s_psv_log || !ps)
+        fprintf(stderr, "  [GPU-D3D11] pixel shader %016llx %s in %.1f ms "
+                "(%ld compiled, %ld from disk, %ld failed)\n",
+                (unsigned long long)v->hash, ps ? "ready" : "FAILED, uber shader kept",
+                (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart,
+                s_psv_built, s_psv_loaded, s_psv_failed);
+    v->ps = ps;
+    InterlockedExchange(&v->state, ps ? PS_READY : PS_FAILED);
+}
+
+static DWORD WINAPI ps_worker(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t i;
+        EnterCriticalSection(&s_psq_lock);
+        while (s_psq_head == s_psq_tail)
+            SleepConditionVariableCS(&s_psq_cv, &s_psq_lock, INFINITE);
+        i = s_psq[s_psq_head++ % PS_SLOTS];
+        LeaveCriticalSection(&s_psq_lock);
+        ps_build(&s_psv[i]);
+    }
+}
+
+static void ps_variants_init(void)
+{
+    const char *e;
+
+    s_psv_mode = 1;
+    if ((e = getenv("RECOMP_GPU_UBERSHADER")) != NULL && e[0] == '1')
+        s_psv_mode = 0;
+    else if ((e = getenv("RECOMP_GPU_SHADER_SYNC")) != NULL && e[0] == '1')
+        s_psv_mode = 2;
+    s_psv_log = (e = getenv("RECOMP_GPU_SHADER_LOG")) != NULL && e[0] == '1';
+    s_psv_check = (e = getenv("RECOMP_GPU_SHADER_CHECK")) != NULL && e[0] == '1';
+    s_hlsl_hash = hash_bytes((const uint8_t *)s_hlsl, sizeof s_hlsl - 1) ^ PS_CACHE_VERSION;
+    if ((e = getenv("RECOMP_GPU_SHADER_CACHE")) != NULL && e[0] && strcmp(e, "0") != 0
+        && strlen(e) < sizeof s_psv_dir) {
+        DWORD a;
+        CreateDirectoryA(e, NULL);
+        a = GetFileAttributesA(e);
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
+            strcpy(s_psv_dir, e);
+        else
+            fprintf(stderr, "  [GPU-D3D11] shader cache %s unusable; not caching\n", e);
+    }
+    if (s_psv_mode == 1) {
+        InitializeCriticalSection(&s_psq_lock);
+        InitializeConditionVariable(&s_psq_cv);
+        s_psq_thread = CreateThread(NULL, 0, ps_worker, NULL, 0, NULL);
+        if (s_psq_thread)
+            SetThreadPriority(s_psq_thread, THREAD_PRIORITY_BELOW_NORMAL);
+        else
+            s_psv_mode = 2;
+    }
+    fprintf(stderr, "  [GPU-D3D11] pixel shaders: %s%s%s\n",
+            s_psv_mode == 0 ? "uber shader only"
+            : s_psv_mode == 1 ? "specialised, compiled in the background"
+            : "specialised, compiled on the draw",
+            s_psv_dir[0] ? ", cache " : "", s_psv_dir);
+}
+
+/* The pixel shader for this draw: its variant if ready, else the uber
+ * shader. *out_v gets the variant when it is the one returned. */
+static ID3D11PixelShader *ps_for(const DrawCB *cb, PsVariant **out_v)
+{
+    PsKey k;
+    uint64_t h;
+    uint32_t i, probe;
+
+    *out_v = NULL;
+    if (!s_psv_mode)
+        return s_ps;
+    ps_key(cb, &k);
+    h = hash_bytes((const uint8_t *)&k, sizeof k);
+    for (i = (uint32_t)h & (PS_SLOTS - 1), probe = 0; probe < PS_SLOTS;
+         i = (i + 1) & (PS_SLOTS - 1), probe++) {
+        PsVariant *v = &s_psv[i];
+        LONG st = v->state;
+        if (st == PS_EMPTY) {
+            v->key = k;
+            v->hash = h;
+            v->state = PS_PENDING;
+            if (s_psv_mode == 2) {
+                ps_build(v);
+            } else {
+                EnterCriticalSection(&s_psq_lock);
+                s_psq[s_psq_tail++ % PS_SLOTS] = i;
+                LeaveCriticalSection(&s_psq_lock);
+                WakeConditionVariable(&s_psq_cv);
+            }
+            st = v->state;
+        } else if (v->hash != h || memcmp(&v->key, &k, sizeof k) != 0) {
+            continue;
+        }
+        if (st != PS_READY)
+            return s_ps;
+        *out_v = v;
+        return v->ps;
+    }
+    return s_ps;                       /* table full */
+}
+
+/* RECOMP_GPU_SHADER_CHECK: the batch's pixels from the uber shader and from
+ * its variant, unblended into float targets, read back and compared. Pixels
+ * neither shader writes keep the clear value, so a discard taken by one
+ * shader only counts as a difference. The caller's draw state is replaced. */
+static void ps_check(PsVariant *v, const Rt *rt, const Nv2aBatch *b)
+{
+    static ID3D11Texture2D *tex[2], *stage[2];
+    static ID3D11RenderTargetView *rtv[2];
+    static uint32_t cw, ch;
+    static const float sentinel[4] = { -7.0f, -7.0f, -7.0f, -7.0f };
+    uint32_t w = rt->w * s_scale, h = rt->h * s_scale, x, y, bad = 0, written = 0, k;
+    D3D11_MAPPED_SUBRESOURCE ma, mb;
+    float worst = 0.0f;
+    int i;
+
+    if (cw != w || ch != h) {
+        D3D11_TEXTURE2D_DESC td;
+        for (i = 0; i < 2; i++) {
+            if (rtv[i]) ID3D11RenderTargetView_Release(rtv[i]);
+            if (tex[i]) ID3D11Texture2D_Release(tex[i]);
+            if (stage[i]) ID3D11Texture2D_Release(stage[i]);
+            rtv[i] = NULL; tex[i] = stage[i] = NULL;
+        }
+        cw = ch = 0;
+        memset(&td, 0, sizeof td);
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        td.SampleDesc.Count = 1;
+        for (i = 0; i < 2; i++) {
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            td.CPUAccessFlags = 0;
+            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex[i]))
+                || FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)tex[i],
+                                                              NULL, &rtv[i])))
+                return;
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &stage[i])))
+                return;
+        }
+        cw = w; ch = h;
+    }
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_bs_opaque, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, s_ds_off, 0);
+    for (i = 0; i < 2; i++) {
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rtv[i], sentinel);
+        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &rtv[i], NULL);
+        ID3D11DeviceContext_PSSetShader(s_ctx, i ? v->ps : s_ps, NULL, 0);
+        upload_and_draw(b->vertices, b->count);
+        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)stage[i],
+                                         (ID3D11Resource *)tex[i]);
+    }
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)stage[0], 0, D3D11_MAP_READ, 0, &ma)))
+        return;
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)stage[1], 0, D3D11_MAP_READ, 0, &mb))) {
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stage[0], 0);
+        return;
+    }
+    for (y = 0; y < h; y++) {
+        const float *pa = (const float *)((const uint8_t *)ma.pData + (size_t)y * ma.RowPitch);
+        const float *pb = (const float *)((const uint8_t *)mb.pData + (size_t)y * mb.RowPitch);
+        for (x = 0; x < w * 4; x += 4) {
+            float d = 0.0f;
+            if (pa[x] == -7.0f && pb[x] == -7.0f)
+                continue;
+            written++;
+            for (k = 0; k < 4; k++) {
+                float e = pa[x + k] - pb[x + k];
+                if (e < 0) e = -e;
+                if (e > d) d = e;
+            }
+            if (d > worst) worst = d;
+            if (d > 0.5f / 255.0f) bad++;
+        }
+    }
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stage[1], 0);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stage[0], 0);
+    v->checked_px += written;
+    /* One line per variant once it is done, and one per batch that differs. */
+    if (!bad && v->checks < 40 && v->checked_px < 50000 && !s_psv_log)
+        return;
+    fprintf(stderr, "  [GPU-D3D11] check %016llx: %s, %u of %u pixels differ, worst %.6f"
+            " (%u batches, %u pixels checked)\n", (unsigned long long)v->hash,
+            bad ? "MISMATCH" : "ok", bad, written, worst, v->checks, v->checked_px);
+}
+
 static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     const Nv2aRenderState *rs = b->state;
@@ -1189,6 +1620,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     DrawCB cb;
     Rt *rt;
     Zb *zb = NULL;
+    ID3D11PixelShader *ps;
+    PsVariant *psv;
     float bf[4];
     int st, mode, cull = 0;
 
@@ -1308,6 +1741,18 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         cull = cull_front == ccw_front ? 1 : 2;
     }
 
+    ps = ps_for(&cb, &psv);
+    if (psv && s_psv_check && psv->checks < 40 && psv->checked_px < 50000) {
+        psv->checks++;
+        set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
+        ID3D11DeviceContext_RSSetState(s_ctx, s_rs[cull]);
+        ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
+        ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, srv);
+        ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 4, smp);
+        ps_check(psv, rt, b);
+    }
     set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
     ID3D11DeviceContext_RSSetState(s_ctx, s_rs[cull]);
     ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(&bd), bf, 0xFFFFFFFFu);
@@ -1315,7 +1760,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                                rs->stencil_ref & 0xFF);
     ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
-    ID3D11DeviceContext_PSSetShader(s_ctx, s_ps, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 4, smp);
