@@ -158,6 +158,8 @@ static const char k_prelude[] =
 "struct PI { float4 p : SV_Position; float4 c0 : COLOR0; float4 c1 : COLOR1;\n"
 "  float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2;\n"
 "  float4 t3 : TEXCOORD3; float fog : TEXCOORD4; float wz : TEXCOORD5;\n"
+"  nointerpolation float4 b0 : BOX0; nointerpolation float4 b1 : BOX1;\n"   /* nv2a_d3d11.c gs */
+"  nointerpolation float4 b2 : BOX2; nointerpolation float4 b3 : BOX3;\n"
 "  float2 cd : SV_ClipDistance0; };\n"
 "struct CO { float4 p : TEXCOORD0; float4 c0 : TEXCOORD1; float4 c1 : TEXCOORD2;\n"
 "  float4 t0 : TEXCOORD3; float4 t1 : TEXCOORD4; float4 t2 : TEXCOORD5;\n"
@@ -197,6 +199,7 @@ static const char k_entries[] =
 "  float z = (g_vp.w - P.z) * g_vp.z;\n"   /* reversed: see nv2a_d3d11.c zb_get */
 "  precise float4 p = float4(ndc * w, z * w, w);\n"
 "  o.p = p; o.wz = w;\n"
+"  o.b0 = o.b1 = o.b2 = o.b3 = float4(1e30, 1e30, -1e30, -1e30);\n"
 "  o.cd = float2(w - 1e-3, g_aa.z != 0.0 ? P.z * w - C[59].z * w : 1.0);\n"
 "  return o;\n"
 "}\n"
