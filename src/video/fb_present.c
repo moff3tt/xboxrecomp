@@ -533,7 +533,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
          * client area is the frame times this, made smaller until the window
          * fits the desktop work area, and centred on it. */
         const char *e = getenv("RECOMP_WINDOW_SCALE");
-        int scale = e ? atoi(e) : 2;
+        const char *ws = getenv("RECOMP_VIDEO_WIDESCREEN");
+        int scale = e ? atoi(e) : 2, wide = ws && strcmp(ws, "1") == 0;
         RECT work;
         if (scale < 1 || scale > 8)
             scale = 2;
@@ -543,6 +544,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         for (;; scale--) {
             r.left = 0; r.top = 0;
             r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
+            if (wide)                     /* anamorphic: shown at 16:9 */
+                r.right = (LONG)((s_fb_height * scale * 16 + 8) / 9);
             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
             if (scale <= 1 || (r.right - r.left <= work.right - work.left
                                && r.bottom - r.top <= work.bottom - work.top))

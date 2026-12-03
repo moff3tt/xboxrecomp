@@ -35,6 +35,7 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | `[graphics] texture_dump` | folder (empty: none) | `RECOMP_GPU_TEX_DUMP` |
 | `[display] fullscreen` | on/off | `RECOMP_FULLSCREEN` |
 | `[display] window_scale` | 1-8 | `RECOMP_WINDOW_SCALE` |
+| `[display] widescreen` | on/off | `RECOMP_VIDEO_WIDESCREEN` |
 | `[input] keyboard` | on/off | `RECOMP_KEYBOARD` |
 | `[input] keyboard_mouse` | on/off | `RECOMP_MKB` |
 | `[env] NAME` | any | `NAME` as written |
@@ -182,7 +183,7 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_GPU_READBACK=1` | off | Copies each presented frame back to guest memory. On by itself when `RECOMP_FB_DUMP` or `RECOMP_FB_DUMP_FLIPS` is set, so dumps keep working. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_DEBUG=1` | off | Creates the D3D11 device with the debug layer (needs the Graphics Tools optional feature). | `nv2a_d3d11.c` |
 | `RECOMP_PRESENT_VSYNC=1` (D3D11 back end) | off | The back end presents without waiting for vblank unless this is `1`: the executor's flip hold already paces the title. | `nv2a_d3d11.c` |
-| `RECOMP_VIDEO_WIDESCREEN=1` | off | Advertises the widescreen EEPROM flag to the title. This does not resize the host window or renderer output. | `kernel_xbox.c` |
+| `RECOMP_VIDEO_WIDESCREEN=1` | off | Advertises the widescreen EEPROM flag to the title. A title that supports it then draws anamorphic: a 16:9 view squeezed into its 4:3 surface. The framebuffer window then opens at 16:9, and the D3D11 back end presents the frame at 16:9 and renders 4/3 more pixels across (`RECOMP_GPU_SCALE` 3 gives 4x3: 2560x1440), so the stretched picture keeps square pixels. A title without widescreen support just looks stretched; leave it off for those. Settings file: `[display] widescreen`. | `kernel_xbox.c`, `nv2a_d3d11.c`, `fb_present.c` |
 | `RECOMP_VIDEO_480P=1` | off | Advertises the 480p EEPROM flag to the title. This does not change host presentation by itself. | `kernel_xbox.c` |
 | `RECOMP_FMV_HOST` | off | Plays a movie through the host player when the title asks to. A substitute for the title's own output. | `kernel_bridge.c` |
 | `RECOMP_FMV_DUMP=<prefix>` | off | Writes two frames of a movie as BMP evidence. | `video_pump.c` |
