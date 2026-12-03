@@ -30,4 +30,8 @@ uint32_t *tex_pack_find(uint64_t key, uint32_t *w, uint32_t *h);
 /* Writes the image to the dump folder unless this key was written already. */
 void tex_pack_dump(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h);
 
+/* Writes B8G8R8A8 rows to a PNG file (for tools such as a title's texture
+ * extractor). Returns 1 on success. */
+int tex_pack_save_png(const char *path, const uint32_t *pix, uint32_t w, uint32_t h);
+
 #endif /* TEX_PACK_H */

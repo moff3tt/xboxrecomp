@@ -304,3 +304,8 @@ void tex_pack_dump(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h)
     if (!png_save(path, pix, w, h))
         fprintf(stderr, "  [TEXPACK] could not write %s\n", path);
 }
+
+int tex_pack_save_png(const char *path, const uint32_t *pix, uint32_t w, uint32_t h)
+{
+    return png_save(path, pix, w, h);
+}
