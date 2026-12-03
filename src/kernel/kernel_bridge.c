@@ -2668,7 +2668,7 @@ static void bridge_KeRemoveQueueDpc(void);   /* defined with the queue */
  * DPC ordering beyond "after the ISR".
  */
 #define XBOX_MAX_PENDING_DPC 64
-typedef struct { uint32_t dpc, arg1, arg2; } PendingDpc;
+typedef struct { uint32_t dpc, arg1, arg2; uint64_t queued_ns; } PendingDpc;
 static PendingDpc g_dpc_queue[XBOX_MAX_PENDING_DPC];
 static volatile LONG g_dpc_head, g_dpc_tail;
 
@@ -2722,6 +2722,7 @@ int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
     g_dpc_queue[tail].dpc  = dpc;
     g_dpc_queue[tail].arg1 = arg1;
     g_dpc_queue[tail].arg2 = arg2;
+    g_dpc_queue[tail].queued_ns = xbox_HostNowNs();
     BRIDGE_MEM8(dpc + 2) = 1;
     g_dpc_tail = next;
     LeaveCriticalSection(&g_dpc_lock);
@@ -3322,6 +3323,34 @@ static void kernel_vblank_tick(void)
     }
 }
 
+/* RECOMP_DPC_TRACE=1: a DPC that waited in the queue over 15 ms or ran over
+ * 5 ms, and a timer-thread sleep that overshot by over 8 ms, each get a line
+ * (times in host ms, the clock of the APU's "no frame" lines). For finding
+ * what holds deferred work up: a DPC late because the timer thread was busy,
+ * descheduled, or kept off the gate. */
+static int dpc_trace(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_DPC_TRACE");
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
+static void dpc_trace_run(const PendingDpc *d, uint64_t start_ns, uint64_t end_ns,
+                          const char *where)
+{
+    static volatile LONG shown;
+    double wait_ms = (double)(start_ns - d->queued_ns) / 1e6;
+    double run_ms = (double)(end_ns - start_ns) / 1e6;
+
+    if ((wait_ms > 15.0 || run_ms > 5.0) && InterlockedIncrement(&shown) <= 400)
+        fprintf(stderr, "[DPC] 0x%08X at %.3f ms (%s): waited %.1f ms, ran %.1f ms\n",
+                BRIDGE_MEM32(d->dpc + 12), (double)start_ns / 1e6, where,
+                wait_ms, run_ms);
+}
+
 /* Take the next DPC off the queue, 0 when it is empty. The Inserted byte is
  * cleared before the routine runs, as the kernel does: the routine may queue
  * itself again. */
@@ -3363,8 +3392,13 @@ static int kernel_drain_dpcs(int *ran)
             xbox_DispatchGateLeave();
             return 0;
         }
-        if (d.dpc && kernel_run_dpc(d.dpc, d.arg1, d.arg2))
-            (*ran)++;
+        {
+            uint64_t t0 = dpc_trace() ? xbox_HostNowNs() : 0;
+            if (d.dpc && kernel_run_dpc(d.dpc, d.arg1, d.arg2))
+                (*ran)++;
+            if (t0 && d.dpc)
+                dpc_trace_run(&d, t0, xbox_HostNowNs(), "timer thread");
+        }
         xbox_DispatchGateLeave();
     }
 }
@@ -3387,9 +3421,13 @@ int xbox_DpcDrainHere(void)
     int ran = 0;
     PendingDpc d;
 
-    while (dpc_pop(&d))
+    while (dpc_pop(&d)) {
+        uint64_t t0 = dpc_trace() ? xbox_HostNowNs() : 0;
         if (d.dpc && kernel_run_dpc(d.dpc, d.arg1, d.arg2))
             ran++;
+        if (t0 && d.dpc)
+            dpc_trace_run(&d, t0, xbox_HostNowNs(), "guest thread");
+    }
     return ran;
 }
 
@@ -3729,15 +3767,34 @@ static void kernel_timer_loop_ns(void)
 
         /* Wakeable: KeInsertQueueDpc ends it, so a DPC that no guest thread
          * drains at a raise runs now rather than at the next edge. */
-        xbox_HostTimerSleepNs(wait);
-        kernel_vblank_tick_ns(xbox_HostNowNs(), &vbl_next);
-        busy = kernel_drain_dpcs(&ran);   /* deferred work, before due timers */
-        now_ms = kernel_timer_clock_ms();
-        kernel_fire_timers(now_ms, &timer_due);
-        if (g_dpc_head != g_dpc_tail)     /* a timer DPC queued on a busy gate */
-            busy = 1;
+        {
+            uint64_t t0 = xbox_HostNowNs(), t1;
+            static int shown;
+            xbox_HostTimerSleepNs(wait);
+            t1 = xbox_HostNowNs();
+            if (dpc_trace() && t1 - t0 > wait + 8 * ms && shown++ < 400)
+                fprintf(stderr, "[DPC] timer thread slept %.1f ms (asked %.1f) at %.3f ms\n",
+                        (double)(t1 - t0) / 1e6, (double)wait / 1e6, (double)t0 / 1e6);
+        }
+        {
+            uint64_t p0 = xbox_HostNowNs(), p1, p2;
+            static int shown;
+            kernel_vblank_tick_ns(p0, &vbl_next);
+            p1 = xbox_HostNowNs();
+            busy = kernel_drain_dpcs(&ran);   /* deferred work, before due timers */
+            now_ms = kernel_timer_clock_ms();
+            p2 = xbox_HostNowNs();
+            kernel_fire_timers(now_ms, &timer_due);
+            if (g_dpc_head != g_dpc_tail)     /* a timer DPC queued on a busy gate */
+                busy = 1;
+            now = xbox_HostNowNs();
+            if (dpc_trace() && now - p0 > 8 * ms && shown++ < 400)
+                fprintf(stderr, "[DPC] timer pass %.1f ms at %.3f ms: vblank %.1f,"
+                        " drain %.1f (%d ran), timers %.1f\n", (double)(now - p0) / 1e6,
+                        (double)p0 / 1e6, (double)(p1 - p0) / 1e6, (double)(p2 - p1) / 1e6,
+                        ran, (double)(now - p2) / 1e6);
+        }
 
-        now = xbox_HostNowNs();
         target = now + 10 * ms;
         if (vbl_next) {
             /* Behind the grid (a late pass): catch up one vblank per
