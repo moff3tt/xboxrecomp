@@ -14,11 +14,12 @@
  * RECOMP_D3D_PRESENT=1 shows the same frames through a D3D11 swap chain of
  * the window's own instead (gpu_present.c): scaled on the GPU, vsync-paced.
  *
- * The window opens at RECOMP_WINDOW_SCALE times the frame (default 2, made
- * smaller until it fits the desktop) and can be resized; the frame is
- * letterboxed to its 4:3 shape. F11 or Alt+Enter toggles borderless
- * fullscreen, RECOMP_FULLSCREEN=1 starts in it. Closing the window ends the
- * process, as the SDL window does.
+ * The window opens at RECOMP_DISPLAY_RESOLUTION, or RECOMP_WINDOW_SCALE
+ * times the frame (default 2), made smaller until it fits the desktop, and
+ * can be resized; the frame is letterboxed to its shape.
+ * RECOMP_DISPLAY_MODE picks windowed, borderless or exclusive fullscreen
+ * (see "Display mode" below); F11 or Alt+Enter toggles. Closing the window
+ * ends the process, as the SDL window does.
  *
  * Off unless RECOMP_FB_WINDOW is set.
  */
@@ -259,15 +260,278 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
     InterlockedExchange(&s_frame_draws, (LONG)draws);
 }
 
-/* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
- * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
- * gpu_present.c; both presenters letterbox to any size.) */
-static void fb_toggle_fullscreen(HWND h)
+/* ── Display mode ──────────────────────────────────────────────────────────
+ *
+ * RECOMP_DISPLAY_MODE (jsrf.ini [display] mode):
+ *   windowed    a window, sized by RECOMP_DISPLAY_RESOLUTION (its client
+ *               area, WxH) or else RECOMP_WINDOW_SCALE times the frame;
+ *   borderless  a borderless window covering the monitor, at the desktop's
+ *               resolution (RECOMP_FULLSCREEN=1 means this too);
+ *   exclusive   fullscreen at its own display mode: the monitor switches to
+ *               RECOMP_DISPLAY_RESOLUTION (default: the desktop's) at
+ *               RECOMP_DISPLAY_REFRESH Hz (default: the desktop's) while the
+ *               window is in front, and back when it is not.
+ *
+ * Exclusive is a mode change (ChangeDisplaySettingsEx, CDS_FULLSCREEN: not
+ * saved, undone when the process ends) under a borderless window, not DXGI's
+ * SetFullscreenState. A flip-model swap chain covering the screen is given
+ * the display directly (independent flip), which is what exclusive mode
+ * was for; and DXGI's own switch, tried first, landed on the wrong mode
+ * (1680x1050 for any non-native mode asked for, on an RTX 2070 Max-Q laptop
+ * where ChangeDisplaySettingsEx sets the same modes correctly). This way it
+ * also works with every presenter and keeps the swap chain's tearing flag.
+ * RECOMP_DISPLAY_MONITOR=N opens on the N-th display Windows lists (1 = the
+ * first); 0 or unset is the primary. F11 or Alt+Enter switches between the
+ * mode's fullscreen and a window (windowed: between a window and
+ * borderless). Every presenter letterboxes the frame to whatever size the
+ * window is. */
+enum { FB_MODE_WINDOWED, FB_MODE_BORDERLESS, FB_MODE_EXCLUSIVE };
+
+static int fb_mode_setting(void)
 {
-    static int full;
+    const char *m = getenv("RECOMP_DISPLAY_MODE"), *fs;
+    if (m && *m) {
+        if (!_stricmp(m, "exclusive"))
+            return FB_MODE_EXCLUSIVE;
+        if (!_stricmp(m, "borderless") || !_stricmp(m, "fullscreen"))
+            return FB_MODE_BORDERLESS;
+        return FB_MODE_WINDOWED;
+    }
+    fs = getenv("RECOMP_FULLSCREEN");
+    return fs && *fs && *fs != '0' ? FB_MODE_BORDERLESS : FB_MODE_WINDOWED;
+}
+
+/* "1920x1080" (also 'X' or '*'); 0 for anything else, "desktop" included. */
+static int fb_parse_size(const char *s, LONG *w, LONG *h)
+{
+    char *end;
+    long a, b;
+    if (!s || !*s)
+        return 0;
+    a = strtol(s, &end, 10);
+    if (end == s || (*end != 'x' && *end != 'X' && *end != '*'))
+        return 0;
+    b = strtol(end + 1, &end, 10);
+    if (*end || a < 320 || b < 240 || a > 16384 || b > 16384)
+        return 0;
+    *w = a;
+    *h = b;
+    return 1;
+}
+
+struct fb_mon_find { const char *name; HMONITOR found; };
+
+static BOOL CALLBACK fb_mon_enum(HMONITOR m, HDC dc, LPRECT r, LPARAM p)
+{
+    struct fb_mon_find *f = (struct fb_mon_find *)p;
+    MONITORINFOEXA mi;
+    (void)dc; (void)r;
+    mi.cbSize = sizeof mi;
+    if (GetMonitorInfoA(m, (MONITORINFO *)&mi) && !_stricmp(mi.szDevice, f->name)) {
+        f->found = m;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* The monitor RECOMP_DISPLAY_MONITOR names: the N-th display attached to
+ * the desktop, in the order Windows enumerates them; else the primary. */
+static HMONITOR fb_monitor(void)
+{
+    const POINT origin = {0, 0};
+    const char *e = getenv("RECOMP_DISPLAY_MONITOR");
+    int want = e ? atoi(e) : 0, n = 0;
+    DWORD i;
+    DISPLAY_DEVICEA dd;
+
+    for (i = 0; want > 0; i++) {
+        dd.cb = sizeof dd;
+        if (!EnumDisplayDevicesA(NULL, i, &dd, 0))
+            break;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) || ++n != want)
+            continue;
+        {
+            struct fb_mon_find f;
+            f.name = dd.DeviceName;
+            f.found = NULL;
+            EnumDisplayMonitors(NULL, NULL, fb_mon_enum, (LPARAM)&f);
+            if (f.found)
+                return f.found;
+        }
+        break;
+    }
+    if (want > 0)
+        fprintf(stderr, "  [FBWIN] no display %d; using the primary\n", want);
+    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
+
+/* The windowed client area: RECOMP_DISPLAY_RESOLUTION, else the frame times
+ * RECOMP_WINDOW_SCALE (16:9 wide when anamorphic), made smaller until the
+ * window fits the work area. *outer gets the window rectangle, centred. */
+static void fb_window_rect(HMONITOR mon, LONG *cw, LONG *ch, RECT *outer)
+{
+    const char *e = getenv("RECOMP_WINDOW_SCALE");
+    const char *ws = getenv("RECOMP_VIDEO_WIDESCREEN");
+    int scale = e ? atoi(e) : 2, wide = ws && strcmp(ws, "1") == 0;
+    LONG w, h, rw, rh;
+    MONITORINFO mi;
+    RECT work, r;
+
+    mi.cbSize = sizeof mi;
+    if (GetMonitorInfoA(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
+    }
+    if (!fb_parse_size(getenv("RECOMP_DISPLAY_RESOLUTION"), &rw, &rh)) {
+        if (scale < 1 || scale > 8)
+            scale = 2;
+        rh = (LONG)s_fb_height * scale;
+        rw = wide ? (LONG)((s_fb_height * scale * 16 + 8) / 9) : (LONG)s_fb_width * scale;
+    }
+    /* Shrink, keeping the shape, until the framed window fits. */
+    for (w = rw, h = rh;; ) {
+        r.left = 0; r.top = 0; r.right = w; r.bottom = h;
+        AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+        if ((r.right - r.left <= work.right - work.left
+             && r.bottom - r.top <= work.bottom - work.top) || h <= 240)
+            break;
+        h -= h / 16 > 1 ? h / 16 : 1;
+        w = (LONG)((long long)rw * h / rh);
+    }
+    if (w != rw)
+        fprintf(stderr, "  [FBWIN] a %ldx%ld window does not fit the desktop: %ldx%ld\n",
+                (long)rw, (long)rh, (long)w, (long)h);
+    *cw = w;
+    *ch = h;
+    outer->left = work.left + ((work.right - work.left) - (r.right - r.left)) / 2;
+    outer->top = work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2;
+    outer->right = outer->left + (r.right - r.left);
+    outer->bottom = outer->top + (r.bottom - r.top);
+}
+
+/* The size the picture will be shown at, before any window exists: for
+ * RECOMP_GPU_SCALE=auto, which renders at least this many lines. */
+void xbox_DisplayOutputSize(uint32_t *w, uint32_t *h)
+{
+    HMONITOR mon = fb_monitor();
+    MONITORINFO mi;
+    LONG cw, ch;
+    RECT outer;
+    int mode = fb_mode_setting();
+
+    mi.cbSize = sizeof mi;
+    if (mode == FB_MODE_EXCLUSIVE
+        && fb_parse_size(getenv("RECOMP_DISPLAY_RESOLUTION"), &cw, &ch)) {
+        /* the mode it will switch to */
+    } else if (mode != FB_MODE_WINDOWED && GetMonitorInfoA(mon, &mi)) {
+        cw = mi.rcMonitor.right - mi.rcMonitor.left;
+        ch = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    } else {
+        fb_window_rect(mon, &cw, &ch, &outer);
+    }
+    *w = (uint32_t)cw;
+    *h = (uint32_t)ch;
+}
+
+static int  s_full;                     /* borderless now */
+static int  s_exclusive;                /* fullscreen in exclusive mode */
+static int  s_mode_set;                 /* the display mode is changed */
+static char s_mode_dev[32];             /* on this monitor */
+
+/* Switches the window's monitor to RECOMP_DISPLAY_RESOLUTION at
+ * RECOMP_DISPLAY_REFRESH Hz; the desktop's size or rate for either that is
+ * not given. CDS_FULLSCREEN: temporary, never written to the registry, and
+ * undone by Windows if the process ends without fb_mode_restore. */
+static int fb_mode_apply(HWND h)
+{
+    MONITORINFOEXA mi;
+    DEVMODEA desk, cur, dm;
+    const char *e = getenv("RECOMP_DISPLAY_REFRESH");
+    LONG w, hh, r;
+    DWORD hz;
+
+    mi.cbSize = sizeof mi;
+    if (s_mode_set
+        || !GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&mi))
+        return s_mode_set;
+    memset(&desk, 0, sizeof desk);
+    desk.dmSize = sizeof desk;
+    memset(&cur, 0, sizeof cur);
+    cur.dmSize = sizeof cur;
+    if (!EnumDisplaySettingsA(mi.szDevice, ENUM_REGISTRY_SETTINGS, &desk)
+        || !EnumDisplaySettingsA(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur))
+        return 0;
+    if (!fb_parse_size(getenv("RECOMP_DISPLAY_RESOLUTION"), &w, &hh)) {
+        w = (LONG)desk.dmPelsWidth;
+        hh = (LONG)desk.dmPelsHeight;
+    }
+    hz = e && atoi(e) > 0 ? (DWORD)atoi(e) : desk.dmDisplayFrequency;
+    if (cur.dmPelsWidth == (DWORD)w && cur.dmPelsHeight == (DWORD)hh
+        && (hz <= 1 || cur.dmDisplayFrequency == hz))
+        return 1;                       /* already there: no flicker */
+    memset(&dm, 0, sizeof dm);
+    dm.dmSize = sizeof dm;
+    dm.dmPelsWidth = (DWORD)w;
+    dm.dmPelsHeight = (DWORD)hh;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if (hz > 1) {
+        dm.dmDisplayFrequency = hz;
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    r = ChangeDisplaySettingsExA(mi.szDevice, &dm, NULL, CDS_FULLSCREEN, NULL);
+    if (r != DISP_CHANGE_SUCCESSFUL && (dm.dmFields & DM_DISPLAYFREQUENCY)) {
+        /* That size exists, but not at that rate: the driver's choice. */
+        fprintf(stderr, "  [FBWIN] %ldx%ld has no %lu Hz mode\n", (long)w, (long)hh,
+                (unsigned long)hz);
+        dm.dmFields &= ~(DWORD)DM_DISPLAYFREQUENCY;
+        r = ChangeDisplaySettingsExA(mi.szDevice, &dm, NULL, CDS_FULLSCREEN, NULL);
+    }
+    if (r != DISP_CHANGE_SUCCESSFUL) {
+        fprintf(stderr, "  [FBWIN] display mode %ldx%ld not available (%ld); staying at "
+                "the desktop's\n", (long)w, (long)hh, (long)r);
+        return 0;
+    }
+    snprintf(s_mode_dev, sizeof s_mode_dev, "%s", mi.szDevice);
+    s_mode_set = 1;
+    if (EnumDisplaySettingsA(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur))
+        fprintf(stderr, "  [FBWIN] display mode %lux%lu @ %lu Hz on %s\n",
+                (unsigned long)cur.dmPelsWidth, (unsigned long)cur.dmPelsHeight,
+                (unsigned long)cur.dmDisplayFrequency, mi.szDevice);
+    return 1;
+}
+
+/* Back to the desktop's own mode. */
+static void fb_mode_restore(void)
+{
+    if (!s_mode_set)
+        return;
+    ChangeDisplaySettingsExA(s_mode_dev, NULL, NULL, 0, NULL);
+    s_mode_set = 0;
+    fprintf(stderr, "  [FBWIN] display mode restored on %s\n", s_mode_dev);
+}
+
+/* A borderless window over its monitor as it is now (after a mode change
+ * the monitor's rectangle is the new mode's). */
+static void fb_cover_monitor(HWND h)
+{
+    MONITORINFO mi;
+    mi.cbSize = sizeof mi;
+    if (GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_SHOWWINDOW);
+}
+
+/* The window as a borderless popup covering its monitor (on), or framed
+ * where it was before (off). */
+static void fb_set_borderless(HWND h, int on)
+{
     static RECT saved;
     static LONG_PTR saved_style;
-    if (!full) {
+    if (on == s_full)
+        return;
+    if (on) {
         MONITORINFO mi;
         mi.cbSize = sizeof mi;
         if (!GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
@@ -278,13 +542,37 @@ static void fb_toggle_fullscreen(HWND h)
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        full = 1;
     } else {
         SetWindowLongPtrA(h, GWL_STYLE, saved_style);
         SetWindowPos(h, NULL, saved.left, saved.top, saved.right - saved.left,
                      saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-        full = 0;
     }
+    s_full = on;
+}
+
+/* Alt+Enter / F11, and the start-up mode. (DXGI's own Alt+Enter is off --
+ * nv2a_d3d11.c, gpu_present.c -- it would switch to the frame's 640x480.)
+ * The window's rectangle is saved before the mode changes and put back
+ * after the desktop's mode is, so both are in desktop coordinates. */
+static void fb_set_fullscreen(HWND h, int on)
+{
+    if (on) {
+        fb_set_borderless(h, 1);
+        if (fb_mode_setting() == FB_MODE_EXCLUSIVE) {
+            s_exclusive = 1;
+            if (fb_mode_apply(h))
+                fb_cover_monitor(h);
+        }
+    } else {
+        s_exclusive = 0;
+        fb_mode_restore();
+        fb_set_borderless(h, 0);
+    }
+}
+
+static void fb_toggle_fullscreen(HWND h)
+{
+    fb_set_fullscreen(h, !s_full);
 }
 
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -299,6 +587,20 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
     switch (m) {
+    case WM_ACTIVATEAPP:
+        /* Exclusive: the desktop gets its own mode back while another
+         * program is in front (Alt+Tab), and this one gets its mode again
+         * when it returns. */
+        if (s_exclusive && s_full) {
+            if (!w) {
+                fb_mode_restore();
+                ShowWindow(h, SW_MINIMIZE);
+            } else if (!s_mode_set && fb_mode_apply(h)) {
+                fb_cover_monitor(h);
+            }
+        }
+        break;
+
     case WM_CLOSE:
     case WM_DESTROY:
         /* Closing the window ends the run. Only stopping this thread left
@@ -310,6 +612,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
          * would otherwise be skipped. RECOMP_CLOSE_KEEPS_RUNNING=1 only
          * closes the window, as before. */
         InterlockedExchange(&s_fb_running, 0);
+        fb_mode_restore();
         if (!getenv("RECOMP_CLOSE_KEEPS_RUNNING")) {
             fprintf(stderr, "  [FBWIN] window closed: exiting\n");
             recomp_exit_hook_run("window");
@@ -529,45 +832,27 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         RegisterClassA(&wc);
     }
     {
-        /* RECOMP_WINDOW_SCALE (1-8, default 2, as in the SDL window): the
-         * client area is the frame times this, made smaller until the window
-         * fits the desktop work area, and centred on it. */
-        const char *e = getenv("RECOMP_WINDOW_SCALE");
-        const char *ws = getenv("RECOMP_VIDEO_WIDESCREEN");
-        int scale = e ? atoi(e) : 2, wide = ws && strcmp(ws, "1") == 0;
-        RECT work;
-        if (scale < 1 || scale > 8)
-            scale = 2;
-        if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
-            work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
-        }
-        for (;; scale--) {
-            r.left = 0; r.top = 0;
-            r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
-            if (wide)                     /* anamorphic: shown at 16:9 */
-                r.right = (LONG)((s_fb_height * scale * 16 + 8) / 9);
-            AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-            if (scale <= 1 || (r.right - r.left <= work.right - work.left
-                               && r.bottom - r.top <= work.bottom - work.top))
-                break;
-        }
+        /* The window's own size (windowed, or what F11 returns to), centred
+         * on the work area of the monitor RECOMP_DISPLAY_MONITOR picks. */
+        LONG cw, ch;
+        fb_window_rect(fb_monitor(), &cw, &ch, &r);
         hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                               work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
-                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
-                               r.right - r.left, r.bottom - r.top,
+                               r.left, r.top, r.right - r.left, r.bottom - r.top,
                                NULL, NULL, GetModuleHandleA(NULL), NULL);
+        if (hwnd)
+            fprintf(stderr, "  [FBWIN] %s, window %ldx%ld\n",
+                    fb_mode_setting() == FB_MODE_EXCLUSIVE ? "exclusive fullscreen"
+                    : fb_mode_setting() == FB_MODE_BORDERLESS ? "borderless fullscreen"
+                    : "windowed", (long)cw, (long)ch);
     }
     if (!hwnd) {
         InterlockedExchange(&s_fb_running, 0);
         return 0;
     }
     hdc = GetDC(hwnd);
-    {
-        const char *fs = getenv("RECOMP_FULLSCREEN");
-        if (fs && *fs && *fs != '0')
-            fb_toggle_fullscreen(hwnd);
-    }
+    if (fb_mode_setting() != FB_MODE_WINDOWED)
+        fb_set_fullscreen(hwnd, 1);
 
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
