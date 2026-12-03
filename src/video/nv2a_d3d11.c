@@ -96,6 +96,7 @@ static const char s_hlsl[] =
 "  float4 g_fc0, g_fc1, g_fogc;\n"
 "  float4 g_st[4];   /* uv scale, has texture, cube */\n"
 "  uint4  g_ext;     /* w-buffer, sprite-clamp stage mask (gs) */\n"
+"  float4 g_tsz[4];  /* texel grid sprites are clamped to (box_clamp) */\n"
 "};\n"
 "cbuffer Misc : register(b1) { float4 g_clear; float4 g_uvscale; };\n"
 "Texture2D T0 : register(t0); Texture2D T1 : register(t1);\n"
@@ -209,12 +210,6 @@ static const char s_hlsl[] =
 "  float2 h = 0.5 / dim, mid = (bx.xy + bx.zw) * 0.5;\n"
 "  return clamp(uv, min(bx.xy + h, mid), max(bx.zw - h, mid));\n"
 "}\n"
-"float2 tdim(uint st) {\n"
-"  uint w, h;\n"
-"  if (st == 0) T0.GetDimensions(w, h); else if (st == 1) T1.GetDimensions(w, h);\n"
-"  else if (st == 2) T2.GetDimensions(w, h); else T3.GetDimensions(w, h);\n"
-"  return float2(w, h);\n"
-"}\n"
 "float4 samp(uint st, float2 uv, float2 gx, float2 gy) {\n"
 "  if (st == 0) return T0.SampleGrad(S0, uv, gx, gy);\n"
 "  if (st == 1) return T1.SampleGrad(S1, uv, gx, gy);\n"
@@ -316,7 +311,7 @@ static const char s_hlsl[] =
 "      float2 uv = (mode == 3 ? c.xy : c.xy / q) * g_st[st].xy;\n"
 "      float2 gx = ddx(uv), gy = ddy(uv);\n"
 "      float3 dgx = ddx(c.xyz), dgy = ddy(c.xyz);\n"
-"      if (bx[st].x <= bx[st].z) uv = box_clamp(uv, bx[st], tdim(st));\n"
+"      if (bx[st].x <= bx[st].z) uv = box_clamp(uv, bx[st], g_tsz[st].xy);\n"
 "      float4 r = 0;\n"
 "      if (mode == 0) r = float4(0, 0, 0, 1);\n"
 "      else if (mode == 1 || mode == 2 || mode == 3) {\n"
@@ -334,7 +329,7 @@ static const char s_hlsl[] =
 "    if (kill) discard;\n"
 "    o = combine(i.c0, i.c1, i.fog, t);\n"
 "  } else if (K_MODE == 1) {\n"
-"    o = i.c0 * T0.Sample(S0, box_clamp(i.t0.xy * g_st[0].xy, i.b0, tdim(0)));\n"
+"    o = i.c0 * T0.Sample(S0, box_clamp(i.t0.xy * g_st[0].xy, i.b0, g_tsz[0].xy));\n"
 "  } else {\n"
 "    o = i.c0;\n"
 "  }\n"
@@ -381,6 +376,7 @@ typedef struct {
     float    fc0[4], fc1[4], fogc[4];
     float    st[4][4];
     uint32_t ext[4];
+    float    tsz[4][4];
 } DrawCB;
 
 typedef struct { float clear[4]; float uvscale[4]; } MiscCB;
@@ -1301,12 +1297,13 @@ static Rt *rt_for_texture(uint32_t va, const Rt *bound)
  * geometry shader keeps from sampling past their edges (s_hlsl gs). */
 static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
                        ID3D11ShaderResourceView **srv2d, ID3D11ShaderResourceView **srvcube,
-                       ID3D11SamplerState **samp, float out[4])
+                       ID3D11SamplerState **samp, float out[4], float tsz[4])
 {
     Rt *src;
     int rect;
 
     out[0] = out[1] = 1.0f; out[2] = 0.0f; out[3] = 0.0f;
+    tsz[0] = tsz[1] = 1.0f;
     *samp = s_samp_linear;
     if (!t)
         return 0;
@@ -1339,6 +1336,8 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
         } else {
             srv2d[st] = src->srv;
         }
+        tsz[0] = (float)(src->w * s_scale);
+        tsz[1] = (float)(src->h * s_scale);
         *samp = texture_sampler(t, 0);
         return 1;
     }
@@ -1355,6 +1354,12 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
         out[1] = rect ? 1.0f / (float)t->height : 1.0f;
         out[2] = 1.0f;
         out[3] = t->cube ? 1.0f : 0.0f;
+        /* The title's texel grid, also for a texture pack's image: an
+         * upscale blends a sprite's edge texels with whatever lay beside
+         * them in the atlas, about one original texel deep, and clamping
+         * half an original texel in keeps that out, as at 1x. */
+        tsz[0] = (float)t->width;
+        tsz[1] = (float)t->height;
         *samp = texture_sampler(t, tex_wants_mips(t) || hd);
         return !t->cube && !tex_wants_mips(t);
     }
@@ -2447,14 +2452,14 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         unpack(rc->final_c1, cb.fc1);
         unpack(b->fog_color, cb.fogc);
         for (st = 0; st < 4; st++)
-            if (bind_stage(st, b->stages[st], rt, 0, srv, srv + 4, &smp[st], cb.st[st]))
+            if (bind_stage(st, b->stages[st], rt, 0, srv, srv + 4, &smp[st], cb.st[st], cb.tsz[st]))
                 edge |= 1u << st;
     } else {
         for (st = 0; st < 4; st++)
             smp[st] = s_samp_linear;
         cb.st[0][0] = cb.st[0][1] = 1.0f;
         if (mode == 1) {
-            edge = bind_stage(0, b->texture, rt, 1, srv, srv + 4, &smp[0], cb.st[0]) ? 1u : 0u;
+            edge = bind_stage(0, b->texture, rt, 1, srv, srv + 4, &smp[0], cb.st[0], cb.tsz[0]) ? 1u : 0u;
             if (!srv[0])
                 mode = 0;          /* undecodable: diffuse, as the CPU path */
         }
