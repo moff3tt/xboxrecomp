@@ -20,6 +20,16 @@
  * so a back end only ever sees surface pixels. Blend, depth, alpha, cull and
  * stencil state arrive in Nv2aRenderState.
  *
+ * Unless the back end runs the transform itself: one that sets
+ * program_ready() is offered each vertex-program and fixed-function batch
+ * untransformed (Nv2aVshBatch: the program or the fixed-function state, c[],
+ * where each attribute lives in guest memory, the triangle list's indices).
+ * If it says yes the batch arrives with Nv2aBatch.program set and the back
+ * end must transform, near-clip and fog exactly as the executor would; if no
+ * (shader still compiling, say) the executor transforms it as above. Batches
+ * the executor must see vertex by vertex -- c[] writes, frame
+ * traces -- never go this way.
+ *
  * Batches from the vertex-program and fixed-function paths also carry what
  * the register combiners need -- all four texture stages, the combiner state,
  * both vertex colours, every stage's coordinates and the fog factor -- so a
@@ -114,11 +124,83 @@ typedef struct {
      * that ignores these draws that pass over the whole surface. */
     uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
     uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
+    /* SET_CONTROL0 Z_PERSPECTIVE_ENABLE (bit 16): a w-buffer. The depth
+     * tested and stored is the eye-space w, interpolated perspective-correct
+     * across the triangle, in depth-buffer units (xemu psh.c), not z/w. A
+     * title's menu can be laid out for it: JSRF's graffiti menu puts every
+     * layer at nearly the same z/w and orders them by w. */
+    uint32_t w_buffer;
 } Nv2aRenderState;
+
+/* A vertex-program batch handed over untransformed, for a back end that runs
+ * the program itself (Nv2aBackend.program_ready). Everything the executor's
+ * own transform reads (nv2a_pb_exec.c program_inputs, nv2a_vsh_interp.c,
+ * program_output_fixup, fog_factor) is here, so the back end can produce the
+ * same per-vertex values the CPU path would have put in Nv2aVertex. */
+#define NV2A_VSH_MAX_INSNS 136
+
+typedef struct {
+    /* 0: reads (0,0,0,1); 1: an array in guest memory; 2: `value`, the
+     * attribute's current value (no array, SET_VERTEX_DATA*). */
+    uint32_t mode;
+    uint32_t type, size, stride;  /* NV097 type nibble, components, bytes */
+    uint32_t offset;              /* guest address of element 0 */
+    /* Array: host pointer to element `first`'s first byte, and the bytes
+     * from there that the batch's indices reach. */
+    const uint8_t *data;
+    uint32_t bytes;
+    float value[4];
+} Nv2aVshAttr;
+
+/* The fixed-function transform and lighting state a batch is drawn with
+ * (nv2a_pb_exec.c ffp_vertex and lit_color, whose rules a back end follows),
+ * set in Nv2aVshBatch.ffp for a fixed-function batch. Matrices are the 16
+ * floats in method order: row i is m[4i..4i+3], applied as m * (x,y,z,w). */
+typedef struct {
+    float    composite[16];
+    float    modelview[16];
+    float    scene_ambient[3];
+    float    material_alpha;
+    uint32_t lit;                 /* lighting on, with a normal array */
+    uint32_t light_mask;          /* SET_LIGHT_ENABLE_MASK: 2 bits a light */
+    uint32_t color_material;      /* SET_COLOR_MATERIAL */
+    uint32_t flip_normals;        /* RECOMP_FFP_FLIP_NORMALS */
+    struct {
+        float ambient[3], diffuse[3], direction[3], position[3];
+        float range, attenuation[3];
+    } light[8];
+} Nv2aFfpState;
+
+typedef struct {
+    /* The program from its start slot to the FINAL instruction, as the
+     * title uploaded it (nv2a_vsh_interp.c documents the encoding). NULL,
+     * with `ffp` set, for a fixed-function batch: its inputs are then
+     * position in attr[0], normal attr[2], colour attr[3] and texture
+     * coordinates attr[9..12], whichever streams the executor took them
+     * from. */
+    const uint32_t (*program)[4];
+    uint32_t length;
+    const Nv2aFfpState *ffp;
+    uint32_t inputs;              /* bit i: the program reads v[i] */
+    const float (*constants)[4];  /* c[0..191] */
+    Nv2aVshAttr attr[16];
+    /* Triangle list of vertex indices, in the order the CPU path would
+     * have drawn them (strip winding included); first/last bound them. */
+    const uint32_t *indices;
+    uint32_t index_count;
+    uint32_t first, last;
+    float aa_sx, aa_sy;           /* scale the program's x and y */
+    uint32_t clip_near_z;         /* clip at z = c[59].z as well as w > 0 */
+    uint32_t fog_enable, fog_mode;
+    float fog_param[2];
+} Nv2aVshBatch;
 
 typedef struct {
     const Nv2aVertex  *vertices;    /* triangle list: count is a multiple of 3 */
     uint32_t           count;
+    /* Set instead of `vertices` when the back end said program_ready() for
+     * it: the back end transforms; count is program->index_count. */
+    const Nv2aVshBatch *program;
     const Nv2aTexture *texture;     /* NULL: untextured */
     const Nv2aRenderState *state;
     /* NULL: draw texture * diffuse as above. Otherwise the register
@@ -139,6 +221,19 @@ typedef struct {
                   uint32_t flags, uint32_t argb, uint32_t zstencil);
     void (*draw)(const Nv2aSurface *s, const Nv2aBatch *b);
     void (*flip)(void);
+    /* Optional: can the back end run this batch's vertex program itself? 1:
+     * the executor sends the batch to draw() with `program` set and does no
+     * transform of its own. 0 (not supported, or not compiled yet): the
+     * executor transforms as usual. Only asked for register-combiner
+     * batches. */
+    int  (*program_ready)(const Nv2aVshBatch *vb);
+    /* Optional, for checking program_ready's transform against the CPU's:
+     * run the batch's program on the n vertices idx[] and return, per
+     * vertex, position (after the x/y scale, w as the program left it),
+     * diffuse, specular, the four texture coordinates and the fog factor in
+     * .x -- what Nv2aVertex would carry. 0 if it could not. */
+    int  (*program_check)(const Nv2aVshBatch *vb, const uint32_t *idx,
+                          uint32_t n, float (*out)[8][4]);
 } Nv2aBackend;
 
 /* Register (or, with NULL, remove) the back end. Call before the title starts

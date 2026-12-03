@@ -345,6 +345,10 @@ static struct {
      * together are what a 3D scene needs and a 2D one never used. */
     uint32_t xf_mode;                   /* TRANSFORM_EXECUTION_MODE: 2 = program */
     uint32_t batches_program, verts_program, tris_behind;
+    uint32_t batches_program_gpu;       /* of those, transformed by the back end */
+    uint32_t batches_ffp_gpu;           /* fixed-function ones, likewise */
+    /* Vertices of program batches kept on the CPU, by why (vsh_cpu_why). */
+    uint32_t vsh_cpu_verts[8];
     uint32_t xf_unique;          /* distinct vertices transformed */
     /* Where program-path triangles go, so "nothing drew" has a reason. */
     uint32_t xf_degenerate, xf_offscreen, xf_drawn;
@@ -845,6 +849,7 @@ static void current_render_state(Nv2aRenderState *r)
     r->stencil_fail      = s_reg[0x0370 / 4];        /* SET_STENCIL_OP_FAIL */
     r->stencil_zfail     = s_reg[0x0374 / 4];        /* SET_STENCIL_OP_ZFAIL */
     r->stencil_zpass     = s_reg[0x0378 / 4];        /* SET_STENCIL_OP_ZPASS */
+    r->w_buffer          = (s_reg[0x0290 / 4] >> 16) & 1;   /* SET_CONTROL0 */
 }
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
@@ -2297,41 +2302,52 @@ static int combiners_active(void)
 /* `combined`: the batch came from the program/fixed-function path with the
  * combiners active, so its vertices carry the full outputs and the batch the
  * combiner state (nv2a_backend.h). */
-static void backend_flush(int textured, int combined)
-{
+/* Everything of a batch but its geometry, into storage the caller owns. */
+typedef struct {
     Nv2aSurface surf;
     Nv2aRenderState rs;
     Nv2aTexture tex, stages[4];
     Nv2aBatch batch;
+} BackendBatch;
+
+static void backend_batch(BackendBatch *B, int textured, int combined)
+{
     int st;
 
-    if (!s_bcount)
-        return;
-    current_surface(&surf);
-    current_render_state(&rs);
-    memset(&batch, 0, sizeof batch);
-    batch.vertices = s_bverts;
-    batch.count = s_bcount;
-    batch.state = &rs;
+    current_surface(&B->surf);
+    current_render_state(&B->rs);
+    memset(&B->batch, 0, sizeof B->batch);
+    B->batch.state = &B->rs;
     if (textured && s_gpu.texs[0].valid) {
-        backend_texture(&s_gpu.texs[0], &tex);
-        batch.texture = &tex;
+        backend_texture(&s_gpu.texs[0], &B->tex);
+        B->batch.texture = &B->tex;
     }
     if (combined) {
-        batch.combiner = &s_gpu.rc;
+        B->batch.combiner = &s_gpu.rc;
         for (st = 0; st < 4; st++)
             if (((s_gpu.rc.stage_program >> (st * 5)) & 0x1F)
                 && s_gpu.texs[st].valid) {
-                backend_texture(&s_gpu.texs[st], &stages[st]);
-                batch.stages[st] = &stages[st];
+                backend_texture(&s_gpu.texs[st], &B->stages[st]);
+                B->batch.stages[st] = &B->stages[st];
             }
         /* FOG_COLOR is R in bits 0-7, the reverse of a D3DCOLOR. */
-        batch.fog_color = (s_gpu.fog_color & 0xFF00FF00u)
-                        | ((s_gpu.fog_color & 0xFF) << 16)
-                        | ((s_gpu.fog_color >> 16) & 0xFF);
-        batch.clip_plane_mode = s_gpu.clip_plane_mode;
+        B->batch.fog_color = (s_gpu.fog_color & 0xFF00FF00u)
+                           | ((s_gpu.fog_color & 0xFF) << 16)
+                           | ((s_gpu.fog_color >> 16) & 0xFF);
+        B->batch.clip_plane_mode = s_gpu.clip_plane_mode;
     }
-    s_backend->draw(&surf, &batch);
+}
+
+static void backend_flush(int textured, int combined)
+{
+    BackendBatch B;
+
+    if (!s_bcount)
+        return;
+    backend_batch(&B, textured, combined);
+    B.batch.vertices = s_bverts;
+    B.batch.count = s_bcount;
+    s_backend->draw(&B.surf, &B.batch);
     s_gpu.tris_drawn += s_bcount / 3;
     s_bcount = 0;
     note_drawn();
@@ -3724,10 +3740,382 @@ static int transform_batch(uint32_t n)
     return 1;
 }
 
+/* The [GPU] report's blend pairs and attribute formats, and the texture-use
+ * tally, for a program or fixed-function batch however it is drawn. */
+static void program_batch_stats(void)
+{
+    uint32_t i;
+
+    if (s_gpu.blend_enable) {
+        uint32_t pair = s_gpu.blend_sfactor << 16 | (s_gpu.blend_dfactor & 0xFFFF);
+        int j;
+        for (j = 0; j < s_gpu.blend_npairs && s_gpu.blend_pairs[j] != pair; j++)
+            ;
+        if (j == s_gpu.blend_npairs && j < 16)
+            s_gpu.blend_pairs[s_gpu.blend_npairs++] = pair;
+    }
+    for (i = 0; i < NV2A_VSH_INPUTS; i++) {
+        const VertexAttr *at = &s_gpu.attr[i];
+        uint32_t f = at->type | (at->size << 4) | (i << 8), j;
+        if (!at->size || !at->stride)
+            continue;
+        for (j = 0; j < (uint32_t)s_gpu.xf_nfmt && s_gpu.xf_fmt[j] != f; j++)
+            ;
+        if (j == (uint32_t)s_gpu.xf_nfmt && s_gpu.xf_nfmt < 16)
+            s_gpu.xf_fmt[s_gpu.xf_nfmt++] = f;
+    }
+    if (s_gpu.texs[0].valid)
+        note_texture_use();
+}
+
+/* ── Vertex programs on the back end ──────────────────────────────────────
+ *
+ * Transforming here -- the interpreter, dedup, clipping, triangle setup and
+ * three full Nv2aVertex per triangle -- was most of this thread in JSRF's
+ * levels, and this thread is the emulated GPU the title's frame waits on. A
+ * back end with program_ready (the D3D11 one) can run the program itself:
+ * it gets the guest's vertex bytes as the attribute arrays describe them,
+ * c[], and the triangle list's indices, and does what program_inputs,
+ * nv2a_vsh_run, program_output_fixup, fog_factor and raster_xf_clipped's
+ * two planes do. When it says no -- shader still compiling, or none -- the
+ * batch goes the CPU way below.
+ *
+ * Kept on the CPU: programs that write c[] (each vertex must run in order),
+ * batches without the register combiners (the back end draws those from
+ * diffuse and texel UVs), points and lines, and a batch whose arrays reach
+ * outside guest memory (fetch_attr reads those vertices as 0,0,0,1 one by
+ * one). Inline-array and immediate-mode vertices go to the back end too,
+ * read from inline_buf (describe_attr).
+ *
+ * RECOMP_GPU_VSH_CHECK=1 (with the D3D11 back end) re-runs sampled batches'
+ * first vertices on the CPU and compares; see program_check_batch. */
+static uint32_t *s_tri_idx;     /* NV_BACKEND_MAX_VERTS, allocated on first use */
+
+/* The batch's triangles as a list of vertex indices, in raster_batch_program's
+ * order and winding. Returns the count, 0 for a primitive it does not draw. */
+static uint32_t triangle_list(uint32_t *o)
+{
+    const uint32_t *x = s_gpu.idx;
+    uint32_t i, k = 0, n = s_gpu.idx_count;
+    int alt = strip_alt_winding();
+
+#define TRI(a, b, c) (o[k] = x[a], o[k + 1] = x[b], o[k + 2] = x[c], k += 3)
+    switch (s_gpu.prim) {
+    case NV_PRIM_TRIANGLES:
+        for (i = 0; i + 2 < n; i += 3) TRI(i, i + 1, i + 2);
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        for (i = 0; i + 2 < n; i++) {
+            if ((i & 1) && alt) TRI(i + 1, i, i + 2);
+            else                TRI(i, i + 1, i + 2);
+        }
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+    case NV_PRIM_POLYGON:
+        for (i = 1; i + 1 < n; i++) TRI(0, i, i + 1);
+        break;
+    case NV_PRIM_QUADS:
+        for (i = 0; i + 3 < n; i += 4) { TRI(i, i + 1, i + 2); TRI(i, i + 2, i + 3); }
+        break;
+    case NV_PRIM_QUAD_STRIP:
+        for (i = 0; i + 3 < n; i += 2) { TRI(i, i + 1, i + 3); TRI(i, i + 3, i + 2); }
+        break;
+    default:
+        break;
+    }
+#undef TRI
+    return k;
+}
+
+static int clip_near_z_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_CLIP_NEAR_Z");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static void program_check_batch(const Nv2aVshBatch *vb);
+
+enum { WHY_CXT, WHY_NO_RC, WHY_PRIM, WHY_RANGE, WHY_NOT_READY,
+       WHY_OTHER, WHY_N };
+static const char *const vsh_cpu_why[WHY_N] = {
+    "c[] writes", "no combiners", "primitive", "outside memory",
+    "shader not ready", "other"
+};
+
+static int program_batch_on_backend_why(int *why);
+static int program_batch_on_backend(void)
+{
+    int why = WHY_OTHER;
+
+    if (!s_backend || !s_backend->program_ready || !s_backend->draw)
+        return 0;
+    if (program_batch_on_backend_why(&why))
+        return 1;
+    s_gpu.vsh_cpu_verts[why] += s_gpu.idx_count;
+    return 0;
+}
+
+/* One input as fetch_attr reads it for vertices lo..hi, into *a; 0 if its
+ * array reaches outside guest memory. `imm`: what an attribute with no array
+ * reads -- its current value for a program (program_inputs), NULL for the
+ * fixed-function path, which reads 0,0,0,1 (fetch_attr alone). */
+static int describe_attr(const VertexAttr *at, const float *imm, uint32_t lo,
+                         uint32_t hi, Nv2aVshAttr *a)
+{
+    memset(a, 0, sizeof *a);
+    if (!at->size && imm) {
+        a->mode = 2;
+        memcpy(a->value, imm, sizeof a->value);
+    } else if (!at->size || !at->stride || (!at->offset && !s_gpu.inline_active)
+               || (at->type != 0 && at->type != 1 && at->type != 2
+                   && at->type != 4 && at->type != 5 && at->type != 6)) {
+        a->mode = 0;                            /* fetch_attr's 0,0,0,1 */
+    } else if (s_gpu.inline_active) {
+        /* INLINE_ARRAY / immediate vertices: `offset` is into inline_buf
+         * (fetch_attr's rule, 0 included). Drawn here rather than on the CPU
+         * because these are decals -- shadows -- over ground the back end
+         * transforms, under a LEQUAL depth test that the CPU's rounding of
+         * the same position fails half the time. */
+        uint64_t start = (uint64_t)at->offset + (uint64_t)lo * at->stride;
+        uint64_t bytes = (uint64_t)(hi - lo) * at->stride + attr_elem_bytes(at);
+
+        if (start + bytes > (uint64_t)s_gpu.inline_count * 4)
+            return 0;
+        a->mode = 1;
+        a->type = at->type;
+        a->size = at->size;
+        a->stride = at->stride;
+        a->offset = at->offset;
+        a->data = (const uint8_t *)s_gpu.inline_buf + start;
+        a->bytes = (uint32_t)bytes;
+    } else {
+        uint64_t start = (uint64_t)at->offset + (uint64_t)lo * at->stride;
+        uint64_t bytes = (uint64_t)(hi - lo) * at->stride + attr_elem_bytes(at);
+
+        if (bytes > (16u << 20) || !guest_span_ok(start, (uint32_t)bytes))
+            return 0;
+        a->mode = 1;
+        a->type = at->type;
+        a->size = at->size;
+        a->stride = at->stride;
+        a->offset = at->offset;
+        a->data = (const uint8_t *)xbox_GetMemoryOffset() + start;
+        a->bytes = (uint32_t)bytes;
+    }
+    return 1;
+}
+
+/* ffp_vertex's and lit_color's state, for a back end. */
+static void ffp_state(Nv2aFfpState *f, int lit)
+{
+    int i, k;
+
+    memcpy(f->composite, s_gpu.composite, sizeof f->composite);
+    memcpy(f->modelview, &s_reg[0x0480 / 4], sizeof f->modelview);
+    for (k = 0; k < 3; k++)
+        f->scene_ambient[k] = reg_f(0x0A10 + 4 * (uint32_t)k);
+    f->material_alpha = reg_f(0x03B4);
+    f->lit = (uint32_t)lit;
+    f->light_mask = s_reg[0x03BC / 4];
+    f->color_material = s_reg[0x0298 / 4];
+    f->flip_normals = (uint32_t)ffp_flip_normals();
+    for (i = 0; i < NV_LIGHTS; i++) {
+        uint32_t b = 0x1000 + (uint32_t)i * 0x80;
+        for (k = 0; k < 3; k++) {
+            f->light[i].ambient[k] = reg_f(b + 0x00 + 4 * (uint32_t)k);
+            f->light[i].diffuse[k] = reg_f(b + 0x0C + 4 * (uint32_t)k);
+            f->light[i].direction[k] = reg_f(b + 0x34 + 4 * (uint32_t)k);
+            f->light[i].position[k] = reg_f(b + 0x5C + 4 * (uint32_t)k);
+            f->light[i].attenuation[k] = reg_f(b + 0x68 + 4 * (uint32_t)k);
+        }
+        f->light[i].range = reg_f(b + 0x24);
+    }
+}
+
+static int program_batch_on_backend_why(int *why)
+{
+    static Nv2aVshBatch vb;
+    static Nv2aFfpState ffp;
+    const uint32_t (*prog)[4] = NULL;
+    uint32_t inputs = 0, n = s_gpu.idx_count, i, lo, hi, count;
+    int program = batch_uses_program();
+    BackendBatch B;
+
+    *why = program && nv2a_vsh_writes_constants() ? WHY_CXT
+         : !combiners_active() ? WHY_NO_RC
+         : WHY_PRIM;
+    if (*why != WHY_PRIM || s_ftrace == 2 || n < 3)
+        return 0;
+    if (s_gpu.prim != NV_PRIM_TRIANGLES && s_gpu.prim != NV_PRIM_TRIANGLE_STRIP
+        && s_gpu.prim != NV_PRIM_TRIANGLE_FAN && s_gpu.prim != NV_PRIM_POLYGON
+        && s_gpu.prim != NV_PRIM_QUADS && s_gpu.prim != NV_PRIM_QUAD_STRIP)
+        return 0;
+    *why = WHY_OTHER;
+    vb.length = 0;
+    if (program && !(vb.length = nv2a_vsh_program_view(&prog, &inputs)))
+        return 0;
+    if (!s_tri_idx && !(s_tri_idx = (uint32_t *)malloc(NV_BACKEND_MAX_VERTS * 4)))
+        return 0;
+    lo = hi = s_gpu.idx[0];
+    for (i = 1; i < n; i++) {
+        uint32_t x = s_gpu.idx[i];
+        if (x < lo) lo = x;
+        if (x > hi) hi = x;
+    }
+    memset(vb.attr, 0, sizeof vb.attr);
+    *why = WHY_RANGE;
+    if (program) {
+        /* program_inputs, an array at a time. */
+        for (i = 0; i < NV2A_VSH_INPUTS; i++)
+            if ((inputs >> i & 1)
+                && !describe_attr(&s_gpu.attr[i], s_gpu.imm_attr[i], lo, hi, &vb.attr[i]))
+                return 0;
+        vb.ffp = NULL;
+    } else {
+        /* ffp_vertex's streams, in the slots Nv2aVshBatch gives them. */
+        int lit = 0;
+
+        if (!describe_attr(&s_gpu.attr[0], NULL, lo, hi, &vb.attr[0])
+            || !describe_attr(color_attr(), NULL, lo, hi, &vb.attr[3])
+            || !describe_attr(texcoord_attr(), NULL, lo, hi, &vb.attr[9]))
+            return 0;
+        for (i = 10; i <= 12; i++)
+            if (!describe_attr(&s_gpu.attr[i], NULL, lo, hi, &vb.attr[i]))
+                return 0;
+        inputs = 1u << 0 | 1u << 3 | 1u << 9 | 1u << 10 | 1u << 11 | 1u << 12;
+        if (s_reg[0x0314 / 4] && s_gpu.attr[2].size) {
+            if (!describe_attr(&s_gpu.attr[2], NULL, lo, hi, &vb.attr[2]))
+                return 0;
+            lit = vb.attr[2].mode == 1;         /* lit_color fetched the normal */
+            if (lit)
+                inputs |= 1u << 2;
+        }
+        *why = WHY_OTHER;
+        if (vb.attr[0].mode != 1)
+            return 0;      /* ffp_vertex fails every vertex: the CPU path drops it */
+        ffp_state(&ffp, lit);
+        vb.ffp = &ffp;
+    }
+    *why = WHY_OTHER;
+    count = triangle_list(s_tri_idx);
+    if (count < 3)
+        return 0;
+    vb.program = prog;
+    vb.inputs = inputs;
+    vb.constants = nv2a_vsh_constants();
+    vb.indices = s_tri_idx;
+    vb.index_count = count;
+    vb.first = lo;
+    vb.last = hi;
+    vb.aa_sx = s_gpu.aa_sx;
+    vb.aa_sy = s_gpu.aa_sy;
+    vb.clip_near_z = (uint32_t)clip_near_z_on();
+    vb.fog_enable = s_gpu.fog_enable;
+    vb.fog_mode = s_gpu.fog_mode;
+    vb.fog_param[0] = s_gpu.fog_param[0];
+    vb.fog_param[1] = s_gpu.fog_param[1];
+    if (!s_backend->program_ready(&vb)) {
+        *why = WHY_NOT_READY;
+        return 0;
+    }
+
+    if (program) {
+        s_gpu.batches_program++;
+        s_gpu.verts_program += n;
+        s_gpu.batches_program_gpu++;
+    } else {
+        s_gpu.batches_ffp++;
+        s_gpu.batches_ffp_gpu++;
+    }
+    program_batch_stats();
+    backend_batch(&B, 1, 1);
+    B.batch.program = &vb;
+    B.batch.count = count;
+    s_backend->draw(&B.surf, &B.batch);
+    s_gpu.tris_drawn += count / 3;
+    note_drawn();
+    if (s_backend->program_check)
+        program_check_batch(&vb);
+    return 1;
+}
+
+/* RECOMP_GPU_VSH_CHECK=1: one batch in 128, for the whole run, its first
+ * 64 indices run through both transforms. A component differs when it is
+ * off by more than 1e-4 + 2e-5 * |CPU value|: the GPU's arithmetic is not
+ * the CPU's to the bit (fused MADs, DP4 in one instruction, divides by
+ * reciprocal), so exact agreement is not expected. */
+static void program_check_batch(const Nv2aVshBatch *vb)
+{
+    static int on = -1;
+    static uint32_t seen, checks, verts, ffp_verts, bad_verts, told;
+    static double worst;
+    static float gpu[64][8][4];
+    uint32_t idx[64], n = s_gpu.idx_count < 64 ? s_gpu.idx_count : 64, i, r, c;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPU_VSH_CHECK");
+        on = e && e[0] == '1';
+    }
+    if (!on || (seen++ & 127))
+        return;
+    memcpy(idx, s_gpu.idx, n * sizeof idx[0]);
+    if (!s_backend->program_check(vb, idx, n, gpu))
+        return;
+    checks++;
+    for (i = 0; i < n; i++) {
+        Nv2aVshOutput o;
+        float cpu[8][4];
+        int bad = 0;
+
+        if (!transform_vertex(idx[i], &o))
+            return;
+        memcpy(cpu[0], o.pos, 16);
+        memcpy(cpu[1], o.d0, 16);
+        memcpy(cpu[2], o.d1, 16);
+        for (r = 0; r < 4; r++)
+            memcpy(cpu[3 + r], o.tex[r], 16);
+        cpu[7][0] = fog_factor(o.fog[0]);
+        cpu[7][1] = cpu[7][2] = cpu[7][3] = 0.0f;
+        verts++;
+        ffp_verts += vb->ffp != NULL;
+        for (r = 0; r < 8; r++)
+            for (c = 0; c < 4; c++) {
+                float a = cpu[r][c], b = gpu[i][r][c];
+                double d, tol;
+                if (a == b || (a != a && b != b))
+                    continue;
+                d = fabs((double)a - (double)b);
+                tol = 1e-4 + 2e-5 * fabs((double)a);
+                if (d / (1.0 + fabs((double)a)) > worst && d == d)
+                    worst = d / (1.0 + fabs((double)a));
+                if (d <= tol)
+                    continue;
+                if (!bad && told < 24) {
+                    told++;
+                    fprintf(stderr, "[VSH-GPU-CHECK] vertex %u output %u.%c: CPU %.9g GPU %.9g"
+                            " (program %u instructions, inputs 0x%04X)\n", idx[i], r,
+                            "xyzw"[c], a, b, vb->length, vb->inputs);
+                }
+                bad = 1;
+            }
+        bad_verts += bad;
+    }
+    if ((checks & 255) == 0 || checks == 16)
+        fprintf(stderr, "[VSH-GPU-CHECK] %u batches, %u vertices (%u fixed-function):"
+                " %u differ; worst relative difference %.3g\n", checks, verts, ffp_verts,
+                bad_verts, worst);
+}
+
 static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
 
+    if (program_batch_on_backend())
+        return;
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
     if (!s_xfp && !(s_xfp = (const Nv2aVshOutput **)calloc(NV_MAX_INDICES,
@@ -3774,14 +4162,7 @@ static void raster_batch_program(void)
             }
         }
     }
-    if (s_gpu.blend_enable) {
-        uint32_t pair = s_gpu.blend_sfactor << 16 | (s_gpu.blend_dfactor & 0xFFFF);
-        int j;
-        for (j = 0; j < s_gpu.blend_npairs && s_gpu.blend_pairs[j] != pair; j++)
-            ;
-        if (j == s_gpu.blend_npairs && j < 16)
-            s_gpu.blend_pairs[s_gpu.blend_npairs++] = pair;
-    }
+    program_batch_stats();
     {
         /* RECOMP_VSH_TRACE=<n>: print n program batches -- attribute setup,
          * raw inputs, key constants, and what came out. */
@@ -3820,19 +4201,6 @@ static void raster_batch_program(void)
                         s_xfp[i]->pos[3]);
         }
     }
-    for (i = 0; i < NV2A_VSH_INPUTS; i++) {
-        const VertexAttr *at = &s_gpu.attr[i];
-        uint32_t f = at->type | (at->size << 4) | (i << 8), j;
-        if (!at->size || !at->stride)
-            continue;
-        for (j = 0; j < (uint32_t)s_gpu.xf_nfmt && s_gpu.xf_fmt[j] != f; j++)
-            ;
-        if (j == (uint32_t)s_gpu.xf_nfmt && s_gpu.xf_nfmt < 16)
-            s_gpu.xf_fmt[s_gpu.xf_nfmt++] = f;
-    }
-    if (s_gpu.texs[0].valid)
-        note_texture_use();
-
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (i = 0; i + 2 < n; i += 3)
@@ -5326,13 +5694,22 @@ void nv2a_pb_exec_report(void)
                     " screen-space, %u triangles fully off-surface\n",
             s_gpu.tris_drawn, s_gpu.batches_untransformed,
             s_gpu.tris_skipped_offscreen);
-    fprintf(stderr, "[GPU] vertex programs: %u batches, %u vertices;"
-                    " %u triangles dropped behind the eye\n",
-            s_gpu.batches_program, s_gpu.verts_program, s_gpu.tris_behind);
+    fprintf(stderr, "[GPU] vertex programs: %u batches (%u run by the back end),"
+                    " %u vertices; %u triangles dropped behind the eye\n",
+            s_gpu.batches_program, s_gpu.batches_program_gpu, s_gpu.verts_program,
+            s_gpu.tris_behind);
+    if (s_gpu.batches_program_gpu || s_gpu.batches_ffp_gpu) {
+        int k;
+        fprintf(stderr, "[GPU]   vertices kept on the CPU:");
+        for (k = 0; k < WHY_N; k++)
+            if (s_gpu.vsh_cpu_verts[k])
+                fprintf(stderr, " %s %u;", vsh_cpu_why[k], s_gpu.vsh_cpu_verts[k]);
+        fputc('\n', stderr);
+    }
     fprintf(stderr, "[GPU] distinct vertices transformed: %u\n", s_gpu.xf_unique);
     if (s_gpu.batches_ffp)
-        fprintf(stderr, "[GPU] fixed-function transform: %u batches\n",
-                s_gpu.batches_ffp);
+        fprintf(stderr, "[GPU] fixed-function transform: %u batches (%u run by the back end)\n",
+                s_gpu.batches_ffp, s_gpu.batches_ffp_gpu);
     fprintf(stderr, "[GPU]   of the rest: %u degenerate/NaN, %u off-surface,"
                     " %u drawn; pixels %llu written, %llu depth-failed;"
                     " x %.0f..%.0f y %.0f..%.0f z %g..%g\n",

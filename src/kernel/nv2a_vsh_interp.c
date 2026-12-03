@@ -288,7 +288,9 @@ static vec4 run_mac(uint32_t op, vec4 a, vec4 b, vec4 c, int *a0)
     case 8: r.v[0] = 1.0f; r.v[1] = a.v[1] * b.v[1];            /* dst */
             r.v[2] = a.v[2]; r.v[3] = b.v[3]; break;
     case 9: for (i = 0; i < 4; i++) r.v[i] = a.v[i] < b.v[i] ? a.v[i] : b.v[i]; break;
-    case 10: for (i = 0; i < 4; i++) r.v[i] = a.v[i] >= b.v[i] ? a.v[i] : b.v[i]; break;
+    /* MAX keeps b on a tie: what the compiler makes of either spelling (one
+     * maxss), and what nv2a_vsh_hlsl.c copies -- it decides max(-0, +0). */
+    case 10: for (i = 0; i < 4; i++) r.v[i] = a.v[i] > b.v[i] ? a.v[i] : b.v[i]; break;
     case 11: for (i = 0; i < 4; i++) r.v[i] = a.v[i] < b.v[i] ? 1.0f : 0.0f; break;
     case 12: for (i = 0; i < 4; i++) r.v[i] = a.v[i] >= b.v[i] ? 1.0f : 0.0f; break;
     case 13: *a0 = (int)floorf(a.v[0] + 0.001f); break;         /* arl */
@@ -700,7 +702,7 @@ static void blk_mac(uint32_t op, const bvec *a, const bvec *b, const bvec *c,
         return;
     case 10:
         for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
-            r->c[k][l] = a->c[k][l] >= b->c[k][l] ? a->c[k][l] : b->c[k][l];
+            r->c[k][l] = a->c[k][l] > b->c[k][l] ? a->c[k][l] : b->c[k][l];
         return;
     case 11:
         for (k = 0; k < 4; k++) for (l = 0; l < BL; l++)
@@ -854,6 +856,47 @@ int nv2a_vsh_run_block(int n, const float (*in)[NV2A_VSH_INPUTS][4],
         }
     }
     return 0;
+}
+
+/* The program as a back end that runs it itself needs it: the instructions
+ * from the start slot through FINAL, and which inputs they read (the
+ * sources dec_reads says the ops use, with an input mux). Worked out once
+ * per program revision. */
+uint32_t nv2a_vsh_program_view(const uint32_t (**prog)[4], uint32_t *inputs)
+{
+    static uint32_t rev, n, used;
+    static int valid;
+
+    if (!valid || rev != s_program_revision) {
+        uint32_t s, k;
+
+        n = used = 0;
+        for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
+            const uint32_t *ins = s_program[s];
+            uint8_t reads = dec_reads(field(ins, 1, 21, 4), field(ins, 1, 25, 3));
+            static const struct { int dw, lo; } mux[3] = { {2, 26}, {2, 11}, {3, 28} };
+
+            for (k = 0; k < 3; k++)
+                if ((reads >> k & 1) && field(ins, mux[k].dw, mux[k].lo, 2) == DEC_INPUT)
+                    used |= 1u << field(ins, 1, 9, 4);
+            if (field(ins, 3, 0, 1)) {
+                n = s - s_start_slot + 1;
+                break;
+            }
+        }
+        if (!n)
+            used = 0;                         /* no FINAL: nothing to run */
+        rev = s_program_revision;
+        valid = 1;
+    }
+    *prog = (const uint32_t (*)[4])s_program[s_start_slot < NV2A_VSH_SLOTS ? s_start_slot : 0];
+    *inputs = used;
+    return n;
+}
+
+const float (*nv2a_vsh_constants(void))[4]
+{
+    return (const float (*)[4])s_const;
 }
 
 int nv2a_vsh_block_ok(void)
