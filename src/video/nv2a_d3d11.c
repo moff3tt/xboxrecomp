@@ -77,6 +77,9 @@ int nv2a_d3d11_install(void) { return 0; }
 #include "kernel/nv2a_backend.h"
 #include "nv2a_vsh_hlsl.h"
 #include "tex_pack.h"
+#include "smaa/AreaTex.h"       /* SMAA's lookup textures (MIT, see smaa/) */
+#include "smaa/SearchTex.h"
+#include "smaa_hlsl.h"          /* s_smaa_hlsl: smaa/SMAA.hlsl, embedded */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void  xbox_FramebufferWindowSetExternalPresent(int on);
@@ -466,7 +469,9 @@ static int                       s_filter_override; /* 0 title, 1 point, 2 aniso
 static UINT                      s_aniso = 16;      /* mipmapped textures; 0 off */
 static int                       s_edge_clamp = 1;  /* RECOMP_GPU_SPRITE_CLAMP */
 static UINT                      s_msaa = 1;        /* RECOMP_GPU_AA: samples per pixel */
-static int                       s_post_aa;         /* RECOMP_GPU_AA: edge smoothing pass */
+static int                       s_post_aa;         /* RECOMP_GPU_AA: 0, POST_EDGE, POST_SMAA */
+#define POST_EDGE 1                                 /* ps_edge, s_hlsl_post */
+#define POST_SMAA 2                                 /* SMAA 1x, smaa/ */
 static ID3D11PixelShader        *s_ps_edge, *s_ps_down, *s_ps_blit;
 static ID3D11Texture2D          *s_post_tex;       /* the edge pass's output */
 static ID3D11RenderTargetView   *s_post_rtv;
@@ -701,10 +706,15 @@ static int ensure_device(void)
             || FAILED(ID3D11Device_CreateBlendState(s_dev, &bd, &s_bs_opaque)))
             return 0;
     }
+    if (s_post_aa == POST_SMAA && !smaa_init()) {
+        fprintf(stderr, "  [GPU-D3D11] SMAA unavailable; using edge smoothing\n");
+        s_post_aa = POST_EDGE;
+    }
     ps_variants_init();
     s_failed = 0;
     fprintf(stderr, "  [GPU-D3D11] device ready (internal scale %ux, MSAA %ux%s)\n",
-            s_scale, s_msaa, s_post_aa ? ", edge smoothing" : "");
+            s_scale, s_msaa, s_post_aa == POST_SMAA ? ", SMAA"
+                             : s_post_aa ? ", edge smoothing" : "");
     return 1;
 }
 
@@ -2737,12 +2747,15 @@ static void misc_cb2(const float a[4], const float b[4])
     }
 }
 
-/* A full-target pass with `ps` reading `src`, into `rtv` (w x h), within
- * the scissor box (0,0)-(sw,sh). */
-static void full_pass(ID3D11RenderTargetView *rtv, float w, float h, LONG sw, LONG sh,
-                      ID3D11PixelShader *ps, ID3D11ShaderResourceView *src)
+/* A full-target pass, `vs` and `ps` reading `src[0..nsrc)`, into `rtv`
+ * (w x h), within the scissor box (0,0)-(sw,sh). */
+static ID3D11SamplerState *s_samp_point;
+static void full_pass_n(ID3D11RenderTargetView *rtv, float w, float h, LONG sw, LONG sh,
+                        ID3D11VertexShader *vs, ID3D11PixelShader *ps,
+                        UINT nsrc, ID3D11ShaderResourceView *const *src)
 {
     ID3D11ShaderResourceView *none[8] = {0};
+    ID3D11SamplerState *smp[2];
     D3D11_VIEWPORT vp;
     D3D11_RECT sc;
     vp.TopLeftX = 0; vp.TopLeftY = 0; vp.Width = w; vp.Height = h;
@@ -2756,14 +2769,210 @@ static void full_pass(ID3D11RenderTargetView *rtv, float w, float h, LONG sw, LO
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, s_ds_off, 0);
     ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
     ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_VSSetShader(s_ctx, s_vs_full, NULL, 0);
+    ID3D11DeviceContext_VSSetShader(s_ctx, vs, NULL, 0);
+    ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 1, 1, &s_cb_misc);
     ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
     ID3D11DeviceContext_PSSetShader(s_ctx, ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 1, 1, &s_cb_misc);
-    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &src);
-    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp_linear);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, nsrc, src);
+    smp[0] = s_samp_linear;
+    smp[1] = s_samp_point ? s_samp_point : s_samp_linear;
+    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 2, smp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, none);
+}
+
+static void full_pass(ID3D11RenderTargetView *rtv, float w, float h, LONG sw, LONG sh,
+                      ID3D11PixelShader *ps, ID3D11ShaderResourceView *src)
+{
+    full_pass_n(rtv, w, h, sw, sh, s_vs_full, ps, 1, &src);
+}
+
+/* ── SMAA 1x (smaa/, MIT) ──────────────────────────────────────────────────
+ *
+ * Its three passes on the presented image, at the internal resolution:
+ * luma edges -> s_smaa_edges, blend weights (from the area and search
+ * lookup textures) -> s_smaa_blend, neighbourhood blending -> s_post_tex.
+ * SMAA.hlsl is used as released; the header below is its porting layer
+ * (SMAA_CUSTOM_SL, our samplers at fixed registers) and the tail our entry
+ * points. Compiled once, when the device is made with RECOMP_GPU_AA=smaa. */
+static const char s_smaa_head[] =
+"#define SMAA_CUSTOM_SL 1\n"
+"#define SMAA_PRESET_HIGH 1\n"
+"#define SMAA_RT_METRICS g_metrics\n"
+"cbuffer Misc : register(b1) { float4 g_metrics; float4 g_unused; };\n"
+"SamplerState LinearSampler : register(s0);\n"
+"SamplerState PointSampler : register(s1);\n"
+"#define SMAATexture2D(tex) Texture2D tex\n"
+"#define SMAATexturePass2D(tex) tex\n"
+"#define SMAASampleLevelZero(tex, coord) tex.SampleLevel(LinearSampler, coord, 0)\n"
+"#define SMAASampleLevelZeroPoint(tex, coord) tex.SampleLevel(PointSampler, coord, 0)\n"
+"#define SMAASampleLevelZeroOffset(tex, coord, offset) tex.SampleLevel(LinearSampler, coord, 0, offset)\n"
+"#define SMAASample(tex, coord) tex.Sample(LinearSampler, coord)\n"
+"#define SMAASamplePoint(tex, coord) tex.Sample(PointSampler, coord)\n"
+"#define SMAASampleOffset(tex, coord, offset) tex.Sample(LinearSampler, coord, offset)\n"
+"#define SMAA_FLATTEN [flatten]\n"
+"#define SMAA_BRANCH [branch]\n"
+"#define SMAATexture2DMS2(tex) Texture2DMS<float4, 2> tex\n"
+"#define SMAALoad(tex, pos, sample) tex.Load(pos, sample)\n"
+"#define SMAAGather(tex, coord) tex.Gather(LinearSampler, coord, 0)\n"
+"#line 1 \"SMAA.hlsl\"\n";
+static const char s_smaa_tail[] =
+"\n#line 1 \"nv2a_d3d11 smaa\"\n"
+"Texture2D colorTex : register(t0);\n"
+"Texture2D edgesTex : register(t1);\n"
+"Texture2D blendTex : register(t2);\n"
+"Texture2D areaTex : register(t3);\n"
+"Texture2D searchTex : register(t4);\n"
+"float2 fs_uv(uint id) { return float2((id << 1) & 2, id & 2); }\n"
+"float4 fs_pos(float2 q) { return float4(q * float2(2, -2) + float2(-1, 1), 0, 1); }\n"
+"struct VE { float4 p : SV_Position; float2 uv : TEXCOORD0; float4 o[3] : TEXCOORD1; };\n"
+"VE vs_smaa_edge(uint id : SV_VertexID) {\n"
+"  VE v; v.uv = fs_uv(id); v.p = fs_pos(v.uv); SMAAEdgeDetectionVS(v.uv, v.o); return v;\n"
+"}\n"
+"float2 ps_smaa_edge(VE v) : SV_Target { return SMAALumaEdgeDetectionPS(v.uv, v.o, colorTex); }\n"
+"struct VW { float4 p : SV_Position; float2 uv : TEXCOORD0; float2 pix : TEXCOORD1;\n"
+"            float4 o[3] : TEXCOORD2; };\n"
+"VW vs_smaa_weight(uint id : SV_VertexID) {\n"
+"  VW v; v.uv = fs_uv(id); v.p = fs_pos(v.uv);\n"
+"  SMAABlendingWeightCalculationVS(v.uv, v.pix, v.o); return v;\n"
+"}\n"
+"float4 ps_smaa_weight(VW v) : SV_Target {\n"
+"  return SMAABlendingWeightCalculationPS(v.uv, v.pix, v.o, edgesTex, areaTex, searchTex, 0);\n"
+"}\n"
+"struct VN { float4 p : SV_Position; float2 uv : TEXCOORD0; float4 o : TEXCOORD1; };\n"
+"VN vs_smaa_blend(uint id : SV_VertexID) {\n"
+"  VN v; v.uv = fs_uv(id); v.p = fs_pos(v.uv); SMAANeighborhoodBlendingVS(v.uv, v.o); return v;\n"
+"}\n"
+"float4 ps_smaa_blend(VN v) : SV_Target {\n"
+"  return float4(SMAANeighborhoodBlendingPS(v.uv, v.o, colorTex, blendTex).rgb, 1);\n"
+"}\n";
+
+static ID3D11VertexShader       *s_smaa_vs[3];
+static ID3D11PixelShader        *s_smaa_ps[3];
+static ID3D11ShaderResourceView *s_smaa_area, *s_smaa_search;
+static ID3D11Texture2D          *s_smaa_tex[2];      /* edges (RG8), weights (RGBA8) */
+static ID3D11RenderTargetView   *s_smaa_rtv[2];
+static ID3D11ShaderResourceView *s_smaa_srv[2];
+static uint32_t                  s_smaa_w, s_smaa_h;
+
+static int smaa_lut(const void *bytes, UINT w, UINT h, UINT pitch, DXGI_FORMAT fmt,
+                    ID3D11ShaderResourceView **srv)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SUBRESOURCE_DATA sd;
+    ID3D11Texture2D *t = NULL;
+    HRESULT hr;
+    memset(&td, 0, sizeof td);
+    td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    sd.pSysMem = bytes; sd.SysMemPitch = pitch; sd.SysMemSlicePitch = 0;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &t)))
+        return 0;
+    hr = ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)t, NULL, srv);
+    ID3D11Texture2D_Release(t);
+    return SUCCEEDED(hr);
+}
+
+/* The shaders and lookup textures; 0 if anything failed. */
+static int smaa_init(void)
+{
+    static const char *const entry[3][2] = {
+        { "vs_smaa_edge", "ps_smaa_edge" }, { "vs_smaa_weight", "ps_smaa_weight" },
+        { "vs_smaa_blend", "ps_smaa_blend" } };
+    size_t nh = sizeof s_smaa_head - 1, nb = sizeof s_smaa_hlsl - 1, nt = sizeof s_smaa_tail - 1;
+    char *src = (char *)malloc(nh + nb + nt);
+    D3D11_SAMPLER_DESC sd;
+    int i, ok = 1;
+
+    if (!src)
+        return 0;
+    memcpy(src, s_smaa_head, nh);
+    memcpy(src + nh, s_smaa_hlsl, nb);
+    memcpy(src + nh + nb, s_smaa_tail, nt);
+    for (i = 0; i < 3 && ok; i++) {
+        ID3DBlob *v = compile_src(src, nh + nb + nt, entry[i][0], "vs_5_0");
+        ID3DBlob *p = v ? compile_src(src, nh + nb + nt, entry[i][1], "ps_5_0") : NULL;
+        ok = v && p
+          && SUCCEEDED(ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(v),
+                                                       ID3D10Blob_GetBufferSize(v), NULL,
+                                                       &s_smaa_vs[i]))
+          && SUCCEEDED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(p),
+                                                      ID3D10Blob_GetBufferSize(p), NULL,
+                                                      &s_smaa_ps[i]));
+        if (v) ID3D10Blob_Release(v);
+        if (p) ID3D10Blob_Release(p);
+    }
+    free(src);
+    memset(&sd, 0, sizeof sd);
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    return ok
+        && smaa_lut(areaTexBytes, AREATEX_WIDTH, AREATEX_HEIGHT, AREATEX_PITCH,
+                    DXGI_FORMAT_R8G8_UNORM, &s_smaa_area)
+        && smaa_lut(searchTexBytes, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, SEARCHTEX_PITCH,
+                    DXGI_FORMAT_R8_UNORM, &s_smaa_search)
+        && SUCCEEDED(ID3D11Device_CreateSamplerState(s_dev, &sd, &s_samp_point));
+}
+
+/* Its two intermediate targets, at the image's size. */
+static int smaa_targets(uint32_t w, uint32_t h)
+{
+    static const DXGI_FORMAT fmt[2] = { DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM };
+    D3D11_TEXTURE2D_DESC td;
+    int i;
+    if (s_smaa_tex[0] && s_smaa_w == w && s_smaa_h == h)
+        return 1;
+    for (i = 0; i < 2; i++) {
+        if (s_smaa_srv[i]) ID3D11ShaderResourceView_Release(s_smaa_srv[i]);
+        if (s_smaa_rtv[i]) ID3D11RenderTargetView_Release(s_smaa_rtv[i]);
+        if (s_smaa_tex[i]) ID3D11Texture2D_Release(s_smaa_tex[i]);
+        s_smaa_srv[i] = NULL; s_smaa_rtv[i] = NULL; s_smaa_tex[i] = NULL;
+    }
+    s_smaa_w = s_smaa_h = 0;
+    for (i = 0; i < 2; i++) {
+        memset(&td, 0, sizeof td);
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = fmt[i];
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_smaa_tex[i]))
+            || FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)s_smaa_tex[i],
+                                                          NULL, &s_smaa_rtv[i]))
+            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_smaa_tex[i],
+                                                            NULL, &s_smaa_srv[i])))
+            return 0;
+    }
+    s_smaa_w = w; s_smaa_h = h;
+    return 1;
+}
+
+/* SMAA from `src` (w x h, the region sw x sh) into s_post_tex. */
+static int smaa_run(ID3D11ShaderResourceView *src, uint32_t w, uint32_t h, LONG sw, LONG sh)
+{
+    static const float zero[4] = {0, 0, 0, 0};
+    ID3D11ShaderResourceView *in[5];
+    float m[4], u[4] = {0, 0, 0, 0};
+
+    if (!smaa_targets(w, h))
+        return 0;
+    m[0] = 1.0f / (float)w; m[1] = 1.0f / (float)h; m[2] = (float)w; m[3] = (float)h;
+    misc_cb2(m, u);
+    ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_smaa_rtv[0], zero);
+    ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_smaa_rtv[1], zero);
+    in[0] = src; in[1] = s_smaa_srv[0]; in[2] = s_smaa_srv[1];
+    in[3] = s_smaa_area; in[4] = s_smaa_search;
+    full_pass_n(s_smaa_rtv[0], (float)w, (float)h, sw, sh, s_smaa_vs[0], s_smaa_ps[0], 1, in);
+    in[1] = s_smaa_srv[0]; in[2] = NULL;
+    full_pass_n(s_smaa_rtv[1], (float)w, (float)h, sw, sh, s_smaa_vs[1], s_smaa_ps[1], 5, in);
+    in[2] = s_smaa_srv[1];
+    full_pass_n(s_post_rtv, (float)w, (float)h, sw, sh, s_smaa_vs[2], s_smaa_ps[2], 3, in);
+    return 1;
 }
 
 /* A grown multisampled target: its single-sampled copy already holds the
@@ -2964,7 +3173,11 @@ static void present(void)
         src = rt->srv;
         tw = rt->w * s_scale;
         th = rt->h * s_scale;
-        if (s_post_aa && post_target(tw, th)) {
+        if (s_post_aa == POST_SMAA && post_target(tw, th)) {
+            if (smaa_run(rt->srv, tw, th, (LONG)(rt->region_w * s_scale),
+                         (LONG)(rt->region_h * s_scale)))
+                src = s_post_srv;
+        } else if (s_post_aa == POST_EDGE && post_target(tw, th)) {
             a[0] = 1.0f / (float)tw; a[1] = 1.0f / (float)th;
             a[2] = (float)(tw - 1); a[3] = (float)(th - 1);
             b[0] = 0.05f; b[1] = 0.125f; b[2] = b[3] = 0.0f;
@@ -3201,7 +3414,7 @@ int nv2a_d3d11_install(void)
         int v = atoi(e);
         s_aniso = v < 2 ? 0u : v > 16 ? 16u : (UINT)v;
     }
-    /* RECOMP_GPU_AA: off, post, msaa2/msaa4/msaa8, or msaaN+post. */
+    /* RECOMP_GPU_AA: off, smaa, post, msaa2/msaa4/msaa8, or msaaN+smaa/+post. */
     if ((e = getenv("RECOMP_GPU_AA")) != NULL) {
         const char *m = strstr(e, "msaa");
         if (!m) m = strstr(e, "MSAA");
@@ -3209,8 +3422,8 @@ int nv2a_d3d11_install(void)
             int v = atoi(m + 4);
             s_msaa = v >= 8 ? 8u : v >= 4 ? 4u : v >= 2 ? 2u : 1u;
         }
-        s_post_aa = strstr(e, "post") || strstr(e, "POST") || strstr(e, "fxaa")
-                 || strstr(e, "FXAA");
+        s_post_aa = (strstr(e, "smaa") || strstr(e, "SMAA")) ? POST_SMAA
+                  : (strstr(e, "post") || strstr(e, "POST")) ? POST_EDGE : 0;
     }
     s_texpack = tex_pack_init();
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
@@ -3218,7 +3431,8 @@ int nv2a_d3d11_install(void)
     xbox_FramebufferWindowSetExternalPresent(1);
     nv2a_backend_register_with_present_sync(&s_backend, be_present_sync);
     fprintf(stderr, "  [GPU-D3D11] NV2A back end registered (scale %ux, AA %s%ux%s)\n",
-            s_scale, "MSAA ", s_msaa, s_post_aa ? " + edge smoothing" : "");
+            s_scale, "MSAA ", s_msaa, s_post_aa == POST_SMAA ? " + SMAA"
+                                      : s_post_aa ? " + edge smoothing" : "");
     return 1;
 }
 

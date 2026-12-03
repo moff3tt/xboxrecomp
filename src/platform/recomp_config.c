@@ -30,8 +30,9 @@ static int cfg_setenv(const char *name, const char *value)
 
 static const char *const k_renderer[] = { "gpu=d3d11", "d3d11=d3d11", "cpu=cpu", NULL };
 static const char *const k_aa[] = {
-    "off=off", "none=off", "post=post", "fxaa=post",
+    "off=off", "none=off", "smaa=smaa", "post=post",
     "msaa2=msaa2", "msaa4=msaa4", "msaa8=msaa8",
+    "msaa2+smaa=msaa2+smaa", "msaa4+smaa=msaa4+smaa", "msaa8+smaa=msaa8+smaa",
     "msaa2+post=msaa2+post", "msaa4+post=msaa4+post", "msaa8+post=msaa8+post", NULL
 };
 
