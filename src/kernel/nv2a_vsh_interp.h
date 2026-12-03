@@ -62,6 +62,14 @@ int  nv2a_vsh_run_block(int n, const float (*in)[NV2A_VSH_INPUTS][4],
                         Nv2aVshOutput *out);
 int  nv2a_vsh_block_ok(void);
 
+/* For a back end that runs the program itself: *prog gets the instructions
+ * from the start slot, and the count through the FINAL one is returned (0:
+ * no program). *inputs gets a mask of the v[] the program reads. Valid until
+ * the title next uploads program words. */
+uint32_t nv2a_vsh_program_view(const uint32_t (**prog)[4], uint32_t *inputs);
+/* c[0..NV2A_VSH_CONSTANTS), live. */
+const float (*nv2a_vsh_constants(void))[4];
+
 /* Direct access, for the self-test. */
 void nv2a_vsh_set_constant(uint32_t index, const float v[4]);
 const float *nv2a_vsh_constant(uint32_t index);   /* for traces */

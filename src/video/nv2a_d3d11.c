@@ -36,6 +36,8 @@
  *                           so frame dumps keep working)
  *   RECOMP_GPU_UBERSHADER=1 no specialised pixel shaders (see ps_for for
  *                           RECOMP_GPU_SHADER_SYNC/_CACHE/_LOG/_CHECK)
+ *   RECOMP_GPU_VSH=0        transform vertices on the CPU (see vsh_init for
+ *                           RECOMP_GPU_VSH_CHECK/_LOG)
  *   RECOMP_GPU_DEBUG=1      D3D11 debug layer
  *   RECOMP_PRESENT_VSYNC=1  wait for vblank in Present (default off: the
  *                           executor's flip hold already paces the title)
@@ -67,6 +69,7 @@ int nv2a_d3d11_install(void) { return 0; }
 #include <string.h>
 
 #include "kernel/nv2a_backend.h"
+#include "nv2a_vsh_hlsl.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void  xbox_FramebufferWindowSetExternalPresent(int on);
@@ -76,7 +79,7 @@ extern void *xbox_FramebufferWindowHandle(void);
 
 static const char s_hlsl[] =
 "cbuffer Draw : register(b0) {\n"
-"  float4 g_vp;      /* 2/w, -2/h, 1/zmax */\n"
+"  float4 g_vp;      /* 2/w, -2/h, 2^-bits, zmax (depth: see zb_get) */\n"
 "  uint4  g_alpha;   /* test enable, func 0-7, ref, stage modes */\n"
 "  uint4  g_rc[8];   /* colour icw, alpha icw, colour ocw, alpha ocw */\n"
 "  float4 g_c0[8];\n"
@@ -85,6 +88,7 @@ static const char s_hlsl[] =
 "  uint4  g_flags;   /* control>>8, r0.a from t0, clip-plane mode, mode */\n"
 "  float4 g_fc0, g_fc1, g_fogc;\n"
 "  float4 g_st[4];   /* uv scale, has texture, cube */\n"
+"  uint4  g_ext;     /* w-buffer */\n"
 "};\n"
 "cbuffer Misc : register(b1) { float4 g_clear; float4 g_uvscale; };\n"
 "Texture2D T0 : register(t0); Texture2D T1 : register(t1);\n"
@@ -111,20 +115,22 @@ static const char s_hlsl[] =
 "#define K_TEX(st)  (g_st[st].z > 0)\n"
 "#define K_CUBE(st) (g_st[st].w > 0)\n"
 "#define RC_STAGES [loop] for (uint s = 0; s < g_fin.w; s++) rc_stage(g_rc[s], g_c0[s], g_c1[s]);\n"
+"#define K_WBUF   0\n"
 "#endif\n"
 "struct VI { float4 pos : POSITION; float4 diff : DIFFUSE; float2 uv : UV;\n"
 "  float4 d0 : D0; float4 d1 : D1; float4 t0 : TC0; float4 t1 : TC1;\n"
 "  float4 t2 : TC2; float4 t3 : TC3; float fog : FOG; };\n"
 "struct PI { float4 p : SV_Position; float4 c0 : COLOR0; float4 c1 : COLOR1;\n"
 "  float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2;\n"
-"  float4 t3 : TEXCOORD3; float fog : TEXCOORD4; };\n"
+"  float4 t3 : TEXCOORD3; float fog : TEXCOORD4; float wz : TEXCOORD5; };\n"
 "PI vs(VI i) {\n"
 "  PI o;\n"
 "  float rhw = i.pos.w;\n"
 "  float w = (rhw > 0.0 && rhw < 1e30) ? 1.0 / rhw : 1.0;\n"
 "  float2 ndc = i.pos.xy * g_vp.xy + float2(-1.0, 1.0);\n"
-"  float z = saturate(i.pos.z * g_vp.z);\n"
+"  float z = saturate((g_vp.w - i.pos.z) * g_vp.z);\n"
 "  o.p = float4(ndc * w, z * w, w);\n"
+"  o.wz = w;\n"
 "  if (g_flags.w == 2) {\n"
 "    o.c0 = i.d0; o.c1 = i.d1; o.t0 = i.t0; o.t1 = i.t1; o.t2 = i.t2; o.t3 = i.t3;\n"
 "    o.fog = i.fog;\n"
@@ -221,7 +227,7 @@ static const char s_hlsl[] =
 "  }\n"
 "  return saturate(r);\n"
 "}\n"
-"float4 ps(PI i) : SV_Target {\n"
+"float4 ps_color(PI i) {\n"
 "  float4 o;\n"
 "  if (K_MODE == 2) {\n"
 "    float4 tc[4] = { i.t0, i.t1, i.t2, i.t3 };\n"
@@ -264,6 +270,21 @@ static const char s_hlsl[] =
 "  }\n"
 "  return o;\n"
 "}\n"
+/* The w-buffer (Nv2aRenderState.w_buffer): the depth is the eye-space w at
+ * the pixel -- wz, w interpolated perspective-correct -- in depth-buffer
+ * units, whole units as the NV2A stores them (xemu psh.c); w <= 0 (behind
+ * the eye) or NaN is the far end. Only a specialised variant writes it, so
+ * every other draw keeps early depth testing; the uber shader, which draws
+ * only until a variant is built, does not. */
+"#if K_WBUF\n"
+"float4 ps(PI i, out float dep : SV_Depth) : SV_Target {\n"
+"  float w = i.wz;\n"
+"  dep = w > 0.0 ? max((g_vp.w - floor(w)) * g_vp.z, 0.0) : 0.0;\n"
+"  return ps_color(i);\n"
+"}\n"
+"#else\n"
+"float4 ps(PI i) : SV_Target { return ps_color(i); }\n"
+"#endif\n"
 "struct FI { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
 "FI vs_full(uint id : SV_VertexID) {\n"
 "  FI o; float2 q = float2((id << 1) & 2, id & 2);\n"
@@ -282,6 +303,7 @@ typedef struct {
     uint32_t flags[4];
     float    fc0[4], fc1[4], fogc[4];
     float    st[4][4];
+    uint32_t ext[4];
 } DrawCB;
 
 typedef struct { float clear[4]; float uvscale[4]; } MiscCB;
@@ -325,12 +347,12 @@ static void d3d_log(const char *what, HRESULT hr)
     fprintf(stderr, "  [GPU-D3D11] %s failed (0x%08lX)\n", what, (unsigned long)hr);
 }
 
-static ID3DBlob *compile_src(const char *src, size_t len, const char *entry,
-                             const char *target)
+static ID3DBlob *compile_src_flags(const char *src, size_t len, const char *entry,
+                                   const char *target, UINT flags)
 {
     ID3DBlob *code = NULL, *err = NULL;
     HRESULT hr = D3DCompile(src, len, "nv2a_d3d11", NULL, NULL,
-                            entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                            entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3 | flags, 0,
                             &code, &err);
     if (FAILED(hr)) {
         fprintf(stderr, "  [GPU-D3D11] shader %s: %s\n", entry,
@@ -340,6 +362,12 @@ static ID3DBlob *compile_src(const char *src, size_t len, const char *entry,
     }
     if (err) ID3D10Blob_Release(err);
     return code;
+}
+
+static ID3DBlob *compile_src(const char *src, size_t len, const char *entry,
+                             const char *target)
+{
+    return compile_src_flags(src, len, entry, target, 0);
 }
 
 static ID3DBlob *compile(const char *entry, const char *target)
@@ -664,6 +692,13 @@ static Rt *rt_get(const Nv2aSurface *s)
     return rt;
 }
 
+/* Depth is stored reversed, as a float: (zmax - z) * 2^-bits, z in the
+ * guest's depth units. JSRF stacks flat menu layers 1-2 units apart near the
+ * far end (z ~ 16763300 of 16777215); stored as z / zmax that is 0.9992,
+ * where a float -- and the D24 conversion -- resolves only about one unit, so
+ * after the rasteriser's z*w/w the layers tie and the wrong one wins.
+ * Near 0 a float keeps a small fraction of a unit. Depth tests are mapped
+ * the other way round (map_depth_cmp) and clears store zmax - value. */
 static Zb *zb_get(uint32_t va, uint32_t w, uint32_t h)
 {
     D3D11_TEXTURE2D_DESC td;
@@ -689,7 +724,7 @@ static Zb *zb_get(uint32_t va, uint32_t w, uint32_t h)
     }
     memset(&td, 0, sizeof td);
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    td.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
@@ -702,7 +737,7 @@ static Zb *zb_get(uint32_t va, uint32_t w, uint32_t h)
     }
     z->va = va; z->w = w; z->h = h; z->last_frame = s_frame;
     ID3D11DeviceContext_ClearDepthStencilView(s_ctx, z->dsv,
-                                              D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+                                              D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
     return z;
 }
 
@@ -1009,6 +1044,19 @@ static D3D11_COMPARISON_FUNC map_cmp(uint32_t f)
                                       : D3D11_COMPARISON_ALWAYS;
 }
 
+/* The depth buffer holds zmax - z (see zb_get), so every ordered test
+ * turns round. */
+static D3D11_COMPARISON_FUNC map_depth_cmp(uint32_t f)
+{
+    switch (map_cmp(f)) {
+    case D3D11_COMPARISON_LESS:          return D3D11_COMPARISON_GREATER;
+    case D3D11_COMPARISON_LESS_EQUAL:    return D3D11_COMPARISON_GREATER_EQUAL;
+    case D3D11_COMPARISON_GREATER:       return D3D11_COMPARISON_LESS;
+    case D3D11_COMPARISON_GREATER_EQUAL: return D3D11_COMPARISON_LESS_EQUAL;
+    default:                             return map_cmp(f);
+    }
+}
+
 static D3D11_STENCIL_OP map_sop(uint32_t op)
 {
     switch (op) {
@@ -1239,6 +1287,7 @@ typedef struct {
 } PsKey;
 
 #define PS_SLOTS 4096u
+#define VS_SLOTS 1024u
 #define PS_CACHE_VERSION 1u     /* bump when ps_header or PsKey changes */
 
 enum { PS_EMPTY, PS_PENDING, PS_READY, PS_FAILED };
@@ -1260,7 +1309,9 @@ static uint64_t           s_hlsl_hash;
 static volatile LONG      s_psv_built, s_psv_loaded, s_psv_failed;
 static CRITICAL_SECTION   s_psq_lock;
 static CONDITION_VARIABLE s_psq_cv;
-static uint32_t           s_psq[PS_SLOTS];   /* each slot is queued at most once */
+/* Each PS slot and each VS slot (vs_for, bit 31 set) is queued at most once. */
+#define PSQ_SIZE (PS_SLOTS + VS_SLOTS)
+static uint32_t           s_psq[PSQ_SIZE];
 static uint32_t           s_psq_head, s_psq_tail;
 static HANDLE             s_psq_thread;
 
@@ -1272,6 +1323,8 @@ static void ps_key(const DrawCB *cb, PsKey *k)
     k->misc = mode;
     if (cb->alpha[0])
         k->misc |= 1u << 2 | (cb->alpha[1] & 7u) << 3;
+    if (cb->ext[0])
+        k->misc |= 1u << 21;                 /* w-buffer */
     if (mode != 2)
         return;
     n = cb->fin[3];
@@ -1300,10 +1353,11 @@ static size_t ps_header(const PsKey *k, char *buf, size_t cap)
         "#define K_ATEST  %uu\n#define K_AFUNC %uu\n"
         "#define K_TEX(st)  (((0x%Xu >> (st)) & 1) != 0)\n"
         "#define K_CUBE(st) (((0x%Xu >> (st)) & 1) != 0)\n"
+        "#define K_WBUF   %u\n"
         "#define RC_STAGES",
         k->misc & 3, k->fin0, k->fin1, (k->misc >> 10) & 1, (k->misc >> 11) & 1,
         (k->misc >> 12) & 1, k->clip, k->prog, (k->misc >> 2) & 1, (k->misc >> 3) & 7,
-        (k->misc >> 13) & 15, (k->misc >> 17) & 15);
+        (k->misc >> 13) & 15, (k->misc >> 17) & 15, (k->misc >> 21) & 1);
     for (s = 0; s < n && len < cap; s++)
         len += (size_t)snprintf(buf + len, cap - len,
                                 " rc_stage(uint4(0x%08Xu,0x%08Xu,0x%08Xu,0x%08Xu), g_c0[%u], g_c1[%u]);",
@@ -1428,6 +1482,9 @@ static void ps_build(PsVariant *v)
     InterlockedExchange(&v->state, ps ? PS_READY : PS_FAILED);
 }
 
+static void vs_build(uint32_t slot);
+static void vsh_init(void);
+
 static DWORD WINAPI ps_worker(LPVOID arg)
 {
     (void)arg;
@@ -1436,9 +1493,12 @@ static DWORD WINAPI ps_worker(LPVOID arg)
         EnterCriticalSection(&s_psq_lock);
         while (s_psq_head == s_psq_tail)
             SleepConditionVariableCS(&s_psq_cv, &s_psq_lock, INFINITE);
-        i = s_psq[s_psq_head++ % PS_SLOTS];
+        i = s_psq[s_psq_head++ % PSQ_SIZE];
         LeaveCriticalSection(&s_psq_lock);
-        ps_build(&s_psv[i]);
+        if (i & 0x80000000u)
+            vs_build(i & 0x7FFFFFFFu);
+        else
+            ps_build(&s_psv[i]);
     }
 }
 
@@ -1464,13 +1524,16 @@ static void ps_variants_init(void)
         else
             fprintf(stderr, "  [GPU-D3D11] shader cache %s unusable; not caching\n", e);
     }
-    if (s_psv_mode == 1) {
+    vsh_init();
+    /* The thread also compiles vertex shaders, so it runs with the uber
+     * pixel shader too; only SHADER_SYNC compiles on the draw. */
+    if (s_psv_mode != 2) {
         InitializeCriticalSection(&s_psq_lock);
         InitializeConditionVariable(&s_psq_cv);
         s_psq_thread = CreateThread(NULL, 0, ps_worker, NULL, 0, NULL);
         if (s_psq_thread)
             SetThreadPriority(s_psq_thread, THREAD_PRIORITY_BELOW_NORMAL);
-        else
+        else if (s_psv_mode == 1)
             s_psv_mode = 2;
     }
     fprintf(stderr, "  [GPU-D3D11] pixel shaders: %s%s%s\n",
@@ -1505,7 +1568,7 @@ static ID3D11PixelShader *ps_for(const DrawCB *cb, PsVariant **out_v)
                 ps_build(v);
             } else {
                 EnterCriticalSection(&s_psq_lock);
-                s_psq[s_psq_tail++ % PS_SLOTS] = i;
+                s_psq[s_psq_tail++ % PSQ_SIZE] = i;
                 LeaveCriticalSection(&s_psq_lock);
                 WakeConditionVariable(&s_psq_cv);
             }
@@ -1609,6 +1672,526 @@ static void ps_check(PsVariant *v, const Rt *rt, const Nv2aBatch *b)
             bad ? "MISMATCH" : "ok", bad, written, worst, v->checks, v->checked_px);
 }
 
+/* ── Vertex programs on the GPU ────────────────────────────────────────────
+ *
+ * The executor runs each batch's vertex program on the CPU, clips and sets
+ * up triangles, and sends three full vertices per triangle: in JSRF's levels
+ * that is most of the executor thread, which is the emulated GPU and what
+ * the title's frame waits on. For a back end that says program_ready() the
+ * executor instead sends the guest's own vertex bytes, the triangle list's
+ * indices and c[], and the program runs here, translated to HLSL
+ * (nv2a_vsh_hlsl.c) -- one vertex shader per program and input formats,
+ * compiled on the pixel-shader thread and kept in the shader cache. A batch
+ * whose shader is not ready yet is transformed by the executor as before.
+ *
+ *   RECOMP_GPU_VSH=0        transform on the CPU, as before
+ *   RECOMP_GPU_VSH_CHECK=1  the executor compares the GPU's vertices with
+ *                           its own for sampled batches (nv2a_pb_exec.c)
+ *   RECOMP_GPU_VSH_LOG=1    log each new vertex shader
+ */
+#define VS_FILE_MAGIC 0x5356324Eu   /* "NV2S" */
+#define VS_RAW_BYTES  (32u << 20)    /* guest vertex bytes, a ring */
+#define VS_IB_BYTES   (8u << 20)     /* indices, a ring */
+#define VS_CHECK_MAX  1024u          /* vertices per program_check */
+#define NV2A_VSH_CONSTANTS_BYTES (192u * 16u)   /* c[0..191] */
+
+typedef struct {
+    uint32_t n;                          /* instructions; words past it are 0 */
+    uint32_t ffp;                        /* nv2a_vsh_hlsl's `ffp` */
+    uint32_t attr[16];                   /* nv2a_vsh_hlsl.h attribute keys */
+    uint32_t words[NV2A_VSH_MAX_INSNS][4];
+} VsKey;
+
+typedef struct {
+    VsKey key;
+    uint64_t hash;
+    volatile LONG state;                 /* PS_EMPTY .. PS_FAILED */
+    ID3D11VertexShader   *vs;
+    ID3D11VertexShader   *vs_check;      /* RECOMP_GPU_VSH_CHECK only */
+    ID3D11GeometryShader *so;            /* vs_check's outputs to s_so */
+} VsVariant;
+
+static VsVariant   *s_vsv;               /* VS_SLOTS, allocated with the device */
+static int          s_vsh_mode;          /* 0 off, 1 on, 2 on and checking */
+static int          s_vsh_log;
+static ID3D11Buffer *s_vraw, *s_vib, *s_cb_vshc, *s_cb_vshd, *s_cb_ffp, *s_so, *s_so_stage;
+static ID3D11ShaderResourceView *s_vraw_srv;
+static uint32_t     s_vraw_pos = VS_RAW_BYTES, s_vib_pos = VS_IB_BYTES;
+static VsVariant   *s_vs_cur;            /* program_ready's yes, for its draw */
+static volatile LONG s_vsv_built, s_vsv_loaded, s_vsv_failed;
+
+/* Mirrors cbuffer Ffp (nv2a_vsh_hlsl.h). */
+typedef struct {
+    float    m[16], mv[16];
+    float    amb[4];
+    uint32_t l[4];
+    float    la[8][4], ld[8][4], dir[8][4], pos[8][4], att[8][4];
+} FfpCB;
+
+/* Mirrors cbuffer VshD (nv2a_vsh_hlsl.h). */
+typedef struct {
+    uint32_t at[16][4];
+    float    imm[16][4];
+    float    aa[4];
+    float    fog[4];
+    uint32_t fogm[4];
+} VshDCB;
+
+static void vsh_init(void)
+{
+    const char *e = getenv("RECOMP_GPU_VSH");
+    D3D11_FEATURE_DATA_D3D11_OPTIONS opt;
+
+    s_vsh_mode = !(e && e[0] == '0');
+    if (s_vsh_mode && (e = getenv("RECOMP_GPU_VSH_CHECK")) != NULL && e[0] == '1')
+        s_vsh_mode = 2;
+    s_vsh_log = (e = getenv("RECOMP_GPU_VSH_LOG")) != NULL && e[0] == '1';
+    /* The vertex bytes go into a dynamic buffer read through an SRV, a
+     * batch at a time behind the GPU: that needs NO_OVERWRITE on it. */
+    memset(&opt, 0, sizeof opt);
+    if (s_vsh_mode
+        && (FAILED(ID3D11Device_CheckFeatureSupport(s_dev, D3D11_FEATURE_D3D11_OPTIONS,
+                                                    &opt, sizeof opt))
+            || !opt.MapNoOverwriteOnDynamicBufferSRV)) {
+        fprintf(stderr, "  [GPU-D3D11] no NO_OVERWRITE on buffer SRVs: vertex"
+                        " programs stay on the CPU\n");
+        s_vsh_mode = 0;
+    }
+    if (s_vsh_mode && !(s_vsv = (VsVariant *)calloc(VS_SLOTS, sizeof *s_vsv)))
+        s_vsh_mode = 0;
+    if (s_vsh_mode) {
+        D3D11_BUFFER_DESC d;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv;
+
+        memset(&d, 0, sizeof d);
+        d.ByteWidth = VS_RAW_BYTES;
+        d.Usage = D3D11_USAGE_DYNAMIC;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        memset(&sv, 0, sizeof sv);
+        sv.Format = DXGI_FORMAT_R32_TYPELESS;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        sv.BufferEx.NumElements = VS_RAW_BYTES / 4;
+        sv.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        if (FAILED(ID3D11Device_CreateBuffer(s_dev, &d, NULL, &s_vraw))
+            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_vraw,
+                                                            &sv, &s_vraw_srv))
+            || !make_buffer(VS_IB_BYTES, D3D11_BIND_INDEX_BUFFER, &s_vib)
+            || !make_buffer(NV2A_VSH_CONSTANTS_BYTES, D3D11_BIND_CONSTANT_BUFFER, &s_cb_vshc)
+            || !make_buffer(sizeof(VshDCB), D3D11_BIND_CONSTANT_BUFFER, &s_cb_vshd)
+            || !make_buffer(sizeof(FfpCB), D3D11_BIND_CONSTANT_BUFFER, &s_cb_ffp)) {
+            d3d_log("vertex program buffers", E_FAIL);
+            s_vsh_mode = 0;
+        }
+    }
+    if (s_vsh_mode == 2) {
+        D3D11_BUFFER_DESC d;
+        memset(&d, 0, sizeof d);
+        d.ByteWidth = VS_CHECK_MAX * 8 * 16;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_STREAM_OUTPUT;
+        if (FAILED(ID3D11Device_CreateBuffer(s_dev, &d, NULL, &s_so)))
+            s_vsh_mode = 1;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (s_vsh_mode == 2
+            && FAILED(ID3D11Device_CreateBuffer(s_dev, &d, NULL, &s_so_stage)))
+            s_vsh_mode = 1;
+    }
+    fprintf(stderr, "  [GPU-D3D11] vertex programs: %s\n",
+            s_vsh_mode == 0 ? "on the CPU (executor)"
+            : s_vsh_mode == 1 ? "on the GPU" : "on the GPU, checked against the CPU");
+}
+
+static uint32_t vsh_attr_key(const Nv2aVshAttr *a)
+{
+    uint32_t k = NV2A_VSH_KEY_USED | (a->mode & 3u);
+
+    if (a->mode == 1)
+        k |= (a->type & 15u) << 4 | (a->size & 15u) << 8
+           | (((a->offset | a->stride) & 3u) == 0 ? 1u : 0u) << 12;
+    return k;
+}
+
+/* Key bytes that matter: the header and the program's own words. */
+static size_t vs_key(const Nv2aVshBatch *vb, VsKey *k)
+{
+    uint32_t i;
+
+    memset(k, 0, offsetof(VsKey, words));
+    k->n = vb->ffp ? 0 : vb->length;
+    if (vb->ffp)
+        k->ffp = NV2A_VSH_FFP | (vb->ffp->lit ? NV2A_VSH_FFP_LIT : 0u);
+    for (i = 0; i < 16; i++)
+        if (vb->inputs >> i & 1)
+            k->attr[i] = vsh_attr_key(&vb->attr[i]);
+    if (k->n)
+        memcpy(k->words, vb->program, (size_t)k->n * sizeof k->words[0]);
+    return offsetof(VsKey, words) + (size_t)k->n * sizeof k->words[0];
+}
+
+static size_t vs_key_len(const VsKey *k)
+{
+    return offsetof(VsKey, words) + (size_t)k->n * sizeof k->words[0];
+}
+
+typedef struct {
+    uint32_t magic, version, keylen, size;
+} VsFileHeader;
+
+static void vs_path(const VsVariant *v, char *path, size_t cap)
+{
+    snprintf(path, cap, "%s\\%016llx.nv2avs", s_psv_dir,
+             (unsigned long long)(v->hash ^ (0x9E3779B97F4A7C15ull * NV2A_VSH_HLSL_VERSION)));
+}
+
+/* The drawing shader's code from the disk cache (the check pair is never
+ * stored). Returns a malloc'd copy and its size, or NULL. */
+static void *vs_load(const VsVariant *v, uint32_t *size)
+{
+    char path[MAX_PATH + 32];
+    VsFileHeader h;
+    void *code = NULL, *key = NULL;
+    size_t kl = vs_key_len(&v->key);
+    FILE *f;
+
+    vs_path(v, path, sizeof path);
+    if (!(f = fopen(path, "rb")))
+        return NULL;
+    if (fread(&h, sizeof h, 1, f) == 1 && h.magic == VS_FILE_MAGIC
+        && h.version == NV2A_VSH_HLSL_VERSION && h.keylen == kl
+        && h.size && h.size < (1u << 20) && (key = malloc(kl)) != NULL
+        && fread(key, kl, 1, f) == 1 && memcmp(key, &v->key, kl) == 0
+        && (code = malloc(h.size)) != NULL && fread(code, h.size, 1, f) != 1) {
+        free(code);
+        code = NULL;
+    }
+    free(key);
+    fclose(f);
+    if (code)
+        *size = h.size;
+    return code;
+}
+
+static void vs_store(const VsVariant *v, ID3DBlob *code)
+{
+    char path[MAX_PATH + 32], tmp[MAX_PATH + 48];
+    VsFileHeader h;
+    FILE *f;
+    int ok;
+
+    vs_path(v, path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
+    h.magic = VS_FILE_MAGIC;
+    h.version = NV2A_VSH_HLSL_VERSION;
+    h.keylen = (uint32_t)vs_key_len(&v->key);
+    h.size = (uint32_t)ID3D10Blob_GetBufferSize(code);
+    if (!(f = fopen(tmp, "wb")))
+        return;
+    ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(&v->key, h.keylen, 1, f) == 1
+      && fwrite(ID3D10Blob_GetBufferPointer(code), h.size, 1, f) == 1;
+    fclose(f);
+    if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+        DeleteFileA(tmp);
+}
+
+/* IEEE strictness: the translation relies on inf (RCP of 0, W of a
+ * pre-transformed vertex) and NaN behaving as on the CPU. */
+#define VS_COMPILE_FLAGS D3DCOMPILE_IEEE_STRICTNESS
+
+static void vs_build(uint32_t slot)
+{
+    VsVariant *v = &s_vsv[slot];
+    ID3D11VertexShader *vs = NULL;
+    LARGE_INTEGER t0, t1, fq;
+    size_t cap = 256u << 10, len = 0;
+    char *src = NULL;
+    void *disk;
+    uint32_t disk_size = 0;
+    int from_disk = 0;
+
+    QueryPerformanceCounter(&t0);
+    if (s_psv_dir[0] && s_vsh_mode == 1 && (disk = vs_load(v, &disk_size)) != NULL) {
+        if (SUCCEEDED(ID3D11Device_CreateVertexShader(s_dev, disk, disk_size, NULL, &vs)))
+            from_disk = 1;
+        else
+            vs = NULL;
+        free(disk);
+    }
+    if (!vs && (src = (char *)malloc(cap)) != NULL
+        && (len = nv2a_vsh_hlsl((const uint32_t (*)[4])v->key.words, v->key.n,
+                                v->key.attr, v->key.ffp, src, cap)) != 0) {
+        ID3DBlob *code = compile_src_flags(src, len, "vs", "vs_5_0", VS_COMPILE_FLAGS);
+        if (code) {
+            if (FAILED(ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(code),
+                                                       ID3D10Blob_GetBufferSize(code),
+                                                       NULL, &vs)))
+                vs = NULL;
+            else if (s_psv_dir[0])
+                vs_store(v, code);
+            ID3D10Blob_Release(code);
+        }
+    }
+    if (vs && s_vsh_mode == 2 && src && len) {
+        /* The check pair: vs_check, and a geometry shader made from it that
+         * streams its outputs out (eight float4 per vertex). */
+        ID3DBlob *code = compile_src_flags(src, len, "vs_check", "vs_5_0", VS_COMPILE_FLAGS);
+        static const D3D11_SO_DECLARATION_ENTRY decl[8] = {
+            {0, "TEXCOORD", 0, 0, 4, 0}, {0, "TEXCOORD", 1, 0, 4, 0},
+            {0, "TEXCOORD", 2, 0, 4, 0}, {0, "TEXCOORD", 3, 0, 4, 0},
+            {0, "TEXCOORD", 4, 0, 4, 0}, {0, "TEXCOORD", 5, 0, 4, 0},
+            {0, "TEXCOORD", 6, 0, 4, 0}, {0, "TEXCOORD", 7, 0, 4, 0},
+        };
+        UINT stride = 8 * 16;
+        if (code) {
+            const void *p = ID3D10Blob_GetBufferPointer(code);
+            SIZE_T n = ID3D10Blob_GetBufferSize(code);
+            if (FAILED(ID3D11Device_CreateVertexShader(s_dev, p, n, NULL, &v->vs_check))
+                || FAILED(ID3D11Device_CreateGeometryShaderWithStreamOutput(
+                       s_dev, p, n, decl, 8, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+                       NULL, &v->so)))
+                fprintf(stderr, "  [GPU-D3D11] vertex shader %016llx: no check shader\n",
+                        (unsigned long long)v->hash);
+            ID3D10Blob_Release(code);
+        }
+    }
+    if (from_disk)
+        InterlockedIncrement(&s_vsv_loaded);
+    else if (vs)
+        InterlockedIncrement(&s_vsv_built);
+    else
+        InterlockedIncrement(&s_vsv_failed);
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fq);
+    if (s_vsh_log || !vs)
+        fprintf(stderr, "  [GPU-D3D11] vertex shader %016llx (%s%u instructions) %s in %.1f ms"
+                " (%ld compiled, %ld from disk, %ld failed)\n",
+                (unsigned long long)v->hash, v->key.ffp ? "fixed function, " : "", v->key.n,
+                vs ? "ready" : len ? "FAILED, CPU transform kept"
+                             : "too long, CPU transform kept",
+                (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart,
+                s_vsv_built, s_vsv_loaded, s_vsv_failed);
+    free(src);
+    v->vs = vs;
+    InterlockedExchange(&v->state, vs ? PS_READY : PS_FAILED);
+}
+
+/* Bytes of guest vertex data the batch uploads, each array padded as
+ * vsh_bind_inputs lays it out. */
+static uint64_t vsh_bytes(const Nv2aVshBatch *vb)
+{
+    uint64_t total = 0;
+    uint32_t i;
+
+    for (i = 0; i < 16; i++)
+        if ((vb->inputs >> i & 1) && vb->attr[i].mode == 1)
+            total += ((uint64_t)vb->attr[i].bytes + 6 + 8 + 15) & ~(uint64_t)15;
+    return total;
+}
+
+static int be_program_ready(const Nv2aVshBatch *vb)
+{
+    static VsKey k;                      /* 2 KB: kept off the stack */
+    size_t kl;
+    uint64_t h;
+    uint32_t i, probe;
+
+    s_vs_cur = NULL;
+    if (!ensure_device() || !s_vsh_mode)
+        return 0;
+    if ((!vb->ffp && (!vb->length || vb->length > NV2A_VSH_MAX_INSNS)) || !vb->index_count
+        || (uint64_t)vb->index_count * 4 > VS_IB_BYTES / 2
+        || vsh_bytes(vb) > VS_RAW_BYTES / 2)
+        return 0;
+    kl = vs_key(vb, &k);
+    h = hash_bytes((const uint8_t *)&k, kl);
+    for (i = (uint32_t)h & (VS_SLOTS - 1), probe = 0; probe < VS_SLOTS;
+         i = (i + 1) & (VS_SLOTS - 1), probe++) {
+        VsVariant *v = &s_vsv[i];
+        LONG st = v->state;
+        if (st == PS_EMPTY) {
+            memcpy(&v->key, &k, sizeof k);
+            v->hash = h;
+            v->state = PS_PENDING;
+            if (!s_psq_thread) {
+                vs_build(i);
+            } else {
+                EnterCriticalSection(&s_psq_lock);
+                s_psq[s_psq_tail++ % PSQ_SIZE] = i | 0x80000000u;
+                LeaveCriticalSection(&s_psq_lock);
+                WakeConditionVariable(&s_psq_cv);
+            }
+            st = v->state;
+        } else if (v->hash != h || v->key.n != k.n || memcmp(&v->key, &k, kl) != 0) {
+            continue;
+        }
+        if (st != PS_READY)
+            return 0;
+        s_vs_cur = v;
+        return 1;
+    }
+    return 0;                            /* table full */
+}
+
+/* c[], the guest's vertex bytes and the per-batch values, bound for the
+ * vertex shader. */
+static int vsh_bind_inputs(const Nv2aVshBatch *vb)
+{
+    D3D11_MAPPED_SUBRESOURCE ms;
+    VshDCB d;
+    ID3D11Buffer *cbs[3];
+    uint64_t total = vsh_bytes(vb);
+    uint32_t i;
+
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_cb_vshc, 0,
+                                       D3D11_MAP_WRITE_DISCARD, 0, &ms)))
+        return 0;
+    memcpy(ms.pData, vb->constants, NV2A_VSH_CONSTANTS_BYTES);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_cb_vshc, 0);
+
+    memset(&d, 0, sizeof d);
+    if (total) {
+        D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
+        uint8_t *dst;
+
+        if (s_vraw_pos + total > VS_RAW_BYTES) {
+            mode = D3D11_MAP_WRITE_DISCARD;
+            s_vraw_pos = 0;
+        }
+        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vraw, 0, mode, 0, &ms)))
+            return 0;
+        dst = (uint8_t *)ms.pData;
+        for (i = 0; i < 16; i++) {
+            const Nv2aVshAttr *a = &vb->attr[i];
+            uint32_t mis, len;
+            if (!(vb->inputs >> i & 1) || a->mode != 1)
+                continue;
+            /* From the dword the first element starts in, so an element sits
+             * at the same place within its dword as in guest memory. */
+            mis = (uint32_t)((uintptr_t)a->data & 3u);
+            len = (a->bytes + mis + 3u) & ~3u;
+            memcpy(dst + s_vraw_pos, a->data - mis, len);
+            /* Element `first` is at s_vraw_pos + mis; element id at that
+             * + (id - first) * stride, which wraps correctly in uint. */
+            d.at[i][0] = s_vraw_pos + mis - a->stride * vb->first;
+            d.at[i][1] = a->stride;
+            s_vraw_pos += (len + 8u + 15u) & ~15u;
+        }
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vraw, 0);
+    }
+    for (i = 0; i < 16; i++)
+        if ((vb->inputs >> i & 1) && vb->attr[i].mode == 2)
+            memcpy(d.imm[i], vb->attr[i].value, sizeof d.imm[i]);
+    d.aa[0] = vb->aa_sx;
+    d.aa[1] = vb->aa_sy;
+    d.aa[2] = vb->clip_near_z ? 1.0f : 0.0f;
+    d.fog[0] = vb->fog_param[0];
+    d.fog[1] = vb->fog_param[1];
+    d.fogm[0] = vb->fog_enable;
+    d.fogm[1] = vb->fog_mode;
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_cb_vshd, 0,
+                                       D3D11_MAP_WRITE_DISCARD, 0, &ms)))
+        return 0;
+    memcpy(ms.pData, &d, sizeof d);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_cb_vshd, 0);
+
+    if (vb->ffp) {
+        const Nv2aFfpState *f = vb->ffp;
+        FfpCB c;
+        memset(&c, 0, sizeof c);
+        memcpy(c.m, f->composite, sizeof c.m);
+        memcpy(c.mv, f->modelview, sizeof c.mv);
+        memcpy(c.amb, f->scene_ambient, 3 * sizeof(float));
+        c.amb[3] = f->material_alpha;
+        c.l[0] = f->light_mask;
+        c.l[1] = f->color_material;
+        c.l[2] = f->flip_normals;
+        for (i = 0; i < 8; i++) {
+            memcpy(c.la[i], f->light[i].ambient, 3 * sizeof(float));
+            memcpy(c.ld[i], f->light[i].diffuse, 3 * sizeof(float));
+            memcpy(c.dir[i], f->light[i].direction, 3 * sizeof(float));
+            memcpy(c.pos[i], f->light[i].position, 3 * sizeof(float));
+            c.pos[i][3] = f->light[i].range;
+            memcpy(c.att[i], f->light[i].attenuation, 3 * sizeof(float));
+        }
+        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_cb_ffp, 0,
+                                           D3D11_MAP_WRITE_DISCARD, 0, &ms)))
+            return 0;
+        memcpy(ms.pData, &c, sizeof c);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_cb_ffp, 0);
+    }
+    cbs[0] = s_cb_vshc;
+    cbs[1] = s_cb_vshd;
+    cbs[2] = s_cb_ffp;
+    ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 2, 3, cbs);
+    ID3D11DeviceContext_VSSetShaderResources(s_ctx, 8, 1, &s_vraw_srv);
+    return 1;
+}
+
+static int vsh_indices(const uint32_t *idx, uint32_t n)
+{
+    D3D11_MAPPED_SUBRESOURCE ms;
+    D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
+    uint32_t bytes = n * 4u;
+
+    if (s_vib_pos + bytes > VS_IB_BYTES) {
+        mode = D3D11_MAP_WRITE_DISCARD;
+        s_vib_pos = 0;
+    }
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vib, 0, mode, 0, &ms)))
+        return 0;
+    memcpy((uint8_t *)ms.pData + s_vib_pos, idx, bytes);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vib, 0);
+    ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_vib, DXGI_FORMAT_R32_UINT, s_vib_pos);
+    s_vib_pos += (bytes + 15u) & ~15u;
+    return 1;
+}
+
+static void vsh_draw(const Nv2aVshBatch *vb)
+{
+    if (!vsh_bind_inputs(vb) || !vsh_indices(vb->indices, vb->index_count))
+        return;
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_DrawIndexed(s_ctx, vb->index_count, 0, 0);
+}
+
+static int be_program_check(const Nv2aVshBatch *vb, const uint32_t *idx,
+                            uint32_t n, float (*out)[8][4])
+{
+    VsVariant *v = s_vs_cur;
+    D3D11_MAPPED_SUBRESOURCE ms;
+    UINT zero = 0;
+    ID3D11Buffer *none = NULL;
+    int ok = 0;
+
+    if (!v || !v->so || !v->vs_check || !n || n > VS_CHECK_MAX)
+        return 0;
+    if (!vsh_bind_inputs(vb) || !vsh_indices(idx, n))
+        return 0;
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, v->vs_check, NULL, 0);
+    ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
+    ID3D11DeviceContext_GSSetShader(s_ctx, v->so, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, NULL, NULL, 0);
+    ID3D11DeviceContext_SOSetTargets(s_ctx, 1, &s_so, &zero);
+    ID3D11DeviceContext_DrawIndexed(s_ctx, n, 0, 0);
+    ID3D11DeviceContext_SOSetTargets(s_ctx, 1, &none, &zero);
+    ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_so_stage,
+                                     (ID3D11Resource *)s_so);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_so_stage, 0,
+                                          D3D11_MAP_READ, 0, &ms))) {
+        memcpy(out, ms.pData, (size_t)n * sizeof *out);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_so_stage, 0);
+        ok = 1;
+    }
+    return ok;
+}
+
 static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     const Nv2aRenderState *rs = b->state;
@@ -1625,7 +2208,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     float bf[4];
     int st, mode, cull = 0;
 
-    if (!b->count || !ensure_device())
+    if (!b->count || !ensure_device() || (b->program && !s_vs_cur))
         return;
     if (!(rt = rt_get(s)))
         return;
@@ -1672,9 +2255,11 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         }
     }
     cb.flags[3] = (uint32_t)mode;
+    cb.ext[0] = rs->w_buffer && zb && (rs->depth_test_enable || rs->depth_write) ? 1u : 0u;
     cb.vp[0] = 2.0f / (float)rt->w;
     cb.vp[1] = -2.0f / (float)rt->h;
-    cb.vp[2] = s->zeta_format == 1 ? 1.0f / 65535.0f : 1.0f / 16777215.0f;
+    cb.vp[2] = s->zeta_format == 1 ? 1.0f / 65536.0f : 1.0f / 16777216.0f;
+    cb.vp[3] = s->zeta_format == 1 ? 65535.0f : 16777215.0f;
     cb.alpha[0] = rs->alpha_test_enable ? 1u : 0u;
     cb.alpha[1] = (rs->alpha_func >= 0x200 && rs->alpha_func <= 0x207)
                 ? rs->alpha_func - 0x200 : 7u;
@@ -1706,7 +2291,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     memset(&dd, 0, sizeof dd);
     if (zb) {
         dd.DepthEnable = (rs->depth_test_enable || rs->depth_write) ? TRUE : FALSE;
-        dd.DepthFunc = rs->depth_test_enable ? map_cmp(rs->depth_func) : D3D11_COMPARISON_ALWAYS;
+        dd.DepthFunc = rs->depth_test_enable ? map_depth_cmp(rs->depth_func)
+                                             : D3D11_COMPARISON_ALWAYS;
         dd.DepthWriteMask = rs->depth_write ? D3D11_DEPTH_WRITE_MASK_ALL
                                             : D3D11_DEPTH_WRITE_MASK_ZERO;
         dd.StencilEnable = rs->stencil_enable ? TRUE : FALSE;
@@ -1742,7 +2328,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
 
     ps = ps_for(&cb, &psv);
-    if (psv && s_psv_check && psv->checks < 40 && psv->checked_px < 50000) {
+    if (psv && s_psv_check && psv->checks < 40 && psv->checked_px < 50000
+        && !b->program) {
         psv->checks++;
         set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
         ID3D11DeviceContext_RSSetState(s_ctx, s_rs[cull]);
@@ -1758,13 +2345,16 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(&bd), bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(&dd),
                                                rs->stencil_ref & 0xFF);
-    ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
+    ID3D11DeviceContext_VSSetShader(s_ctx, b->program ? s_vs_cur->vs : s_vs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
     ID3D11DeviceContext_PSSetShader(s_ctx, ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 4, smp);
-    upload_and_draw(b->vertices, b->count);
+    if (b->program)
+        vsh_draw(b->program);
+    else
+        upload_and_draw(b->vertices, b->count);
     rt->last_frame = s_frame;
 }
 
@@ -1824,8 +2414,9 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         if (zb) {
             UINT cf = ((flags & 1) ? D3D11_CLEAR_DEPTH : 0)
                     | ((flags & 2) ? D3D11_CLEAR_STENCIL : 0);
-            float depth = s->zeta_format == 1 ? (float)(zstencil & 0xFFFF) / 65535.0f
-                                              : (float)(zstencil >> 8) / 16777215.0f;
+            float depth = s->zeta_format == 1
+                ? (float)(0xFFFFu - (zstencil & 0xFFFF)) * (1.0f / 65536.0f)
+                : (float)(0xFFFFFFu - (zstencil >> 8)) * (1.0f / 16777216.0f);
             ID3D11DeviceContext_ClearDepthStencilView(s_ctx, zb->dsv, cf, depth,
                                                       (UINT8)(zstencil & 0xFF));
         }
@@ -2059,7 +2650,8 @@ static void be_flip(void)
     }
 }
 
-static const Nv2aBackend s_backend = { be_clear, be_draw, be_flip };
+static const Nv2aBackend s_backend = { be_clear, be_draw, be_flip,
+                                        be_program_ready, be_program_check };
 
 int nv2a_d3d11_install(void)
 {
