@@ -36,6 +36,7 @@ const RecompConfigKey recomp_config_std_keys[] = {
     { "graphics", "anisotropic_filtering", "RECOMP_GPU_ANISO",     RECOMP_CFG_INT,  0, 16, NULL },
     { "graphics", "vsync",                 "RECOMP_PRESENT_VSYNC", RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "graphics", "texture_pack",          "RECOMP_GPU_TEX_PACK",  RECOMP_CFG_STRING, 0, 0, NULL },
+    { "graphics", "texture_dump",          "RECOMP_GPU_TEX_DUMP",  RECOMP_CFG_STRING, 0, 0, NULL },
     { "display",  "fullscreen",            "RECOMP_FULLSCREEN",    RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "display",  "window_scale",          "RECOMP_WINDOW_SCALE",  RECOMP_CFG_INT,  1, 8,  NULL },
     { "input",    "keyboard",              "RECOMP_KEYBOARD",      RECOMP_CFG_BOOL, 0, 0,  NULL },

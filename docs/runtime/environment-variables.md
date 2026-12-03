@@ -31,6 +31,7 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | `[graphics] anisotropic_filtering` | 0-16 | `RECOMP_GPU_ANISO` |
 | `[graphics] vsync` | on/off | `RECOMP_PRESENT_VSYNC` |
 | `[graphics] texture_pack` | folder (empty: none) | `RECOMP_GPU_TEX_PACK` |
+| `[graphics] texture_dump` | folder (empty: none) | `RECOMP_GPU_TEX_DUMP` |
 | `[display] fullscreen` | on/off | `RECOMP_FULLSCREEN` |
 | `[display] window_scale` | 1-8 | `RECOMP_WINDOW_SCALE` |
 | `[input] keyboard` | on/off | `RECOMP_KEYBOARD` |
