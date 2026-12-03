@@ -1,0 +1,33 @@
+/*
+ * Texture dumps and replacement packs for the D3D11 back end (Windows).
+ *
+ *   RECOMP_GPU_TEX_DUMP=<dir>   write every texture the title uploads to
+ *                               <dir> as <w>x<h>_<key>.png, once per image
+ *   RECOMP_GPU_TEX_PACK=<dir>   draw <dir>'s PNGs in place of the textures
+ *                               whose key their names end with
+ *                               (settings file: [graphics] texture_pack)
+ *
+ * The key is a hash of the decoded image (level 0, B8G8R8A8) and its size,
+ * so it does not depend on where the title put the texture, its format or
+ * palette, or the run: the same picture gets the same name every time. A
+ * pack file may be any size (an upscale keeps its texture's coordinates,
+ * which are normalised) and any name that ends in _<16 hex digits>.png, in
+ * any subfolder, so a pack can be sorted by hand ("menu/title_<key>.png").
+ */
+#ifndef TEX_PACK_H
+#define TEX_PACK_H
+
+#include <stdint.h>
+
+/* Reads the switches and indexes the pack. Returns 1 when either is on. */
+int tex_pack_init(void);
+
+uint64_t tex_pack_key(const uint32_t *pix, uint32_t w, uint32_t h);
+
+/* The pack's image for `key`, malloc'd B8G8R8A8 rows (free() it), or NULL. */
+uint32_t *tex_pack_find(uint64_t key, uint32_t *w, uint32_t *h);
+
+/* Writes the image to the dump folder unless this key was written already. */
+void tex_pack_dump(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h);
+
+#endif /* TEX_PACK_H */

@@ -18,9 +18,9 @@ if(WIN32)
     # gpu_present.c: the framebuffer window's D3D11 presenter.
     # nv2a_d3d11.c: the NV2A render back end (RECOMP_GPU=d3d11), and
     # nv2a_vsh_hlsl.c the vertex-program translation it runs programs with.
-    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c nv2a_vsh_hlsl.c)
+    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c nv2a_vsh_hlsl.c tex_pack.c)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
-                          d3d11 dxgi dxguid d3dcompiler)
+                          d3d11 dxgi dxguid d3dcompiler windowscodecs uuid)
 else()
     # The framebuffer window on POSIX hosts: SDL2, on the process main thread
     # (fb_present_sdl.c), which then also pumps the events the game

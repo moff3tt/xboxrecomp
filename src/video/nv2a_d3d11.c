@@ -76,6 +76,7 @@ int nv2a_d3d11_install(void) { return 0; }
 
 #include "kernel/nv2a_backend.h"
 #include "nv2a_vsh_hlsl.h"
+#include "tex_pack.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void  xbox_FramebufferWindowSetExternalPresent(int on);
@@ -407,6 +408,7 @@ static uint32_t                  s_draw_seq;
 static int                       s_filter_override; /* 0 title, 1 point, 2 aniso */
 static UINT                      s_aniso = 16;      /* mipmapped textures; 0 off */
 static int                       s_edge_clamp = 1;  /* RECOMP_GPU_SPRITE_CLAMP */
+static int                       s_texpack;         /* RECOMP_GPU_TEX_PACK / _DUMP */
 static int                       s_cull;
 static int                       s_vsync;
 /* The swap chain was made with ALLOW_TEARING: Present(0) then never waits
@@ -855,6 +857,10 @@ typedef struct {
     uint32_t checked_frame, used_frame;
     int next;                           /* bucket chain, -1 ends */
     int mips;
+    int hd;                             /* drawing a texture pack's image */
+    int hd_tex;                         /* `tex` was made for one (mips) */
+    uint32_t tw, th;                    /* `tex`'s size */
+    uint32_t changes;                   /* times the title rewrote it */
     ID3D11Texture2D          *tex;
     ID3D11ShaderResourceView *srv;
 } Tex;
@@ -946,18 +952,43 @@ static int tex_upload(Tex *e)
         free(pix);
         return 0;
     }
+    /* Texture packs (tex_pack.h): dump the image, or draw the pack's in its
+     * place. A replacement gets a mip chain even where the title's texture
+     * has none: an upscaled menu bitmap is minified on screen, and without
+     * mips it would shimmer. A texture the title rewrites often (a movie,
+     * a dynamic map) is not dumped after its first few versions. */
+    e->hd = 0;
+    if (s_texpack && !t->cube) {
+        uint64_t key = tex_pack_key(pix, w, h);
+        uint32_t rw, rh, *rep;
+        if (e->changes < 4)
+            tex_pack_dump(key, pix, w, h);
+        if ((rep = tex_pack_find(key, &rw, &rh)) != NULL) {
+            free(pix);
+            pix = rep;
+            w = rw;
+            h = rh;
+            e->hd = 1;
+        }
+    }
+    if (e->tex && (e->tw != w || e->th != h || e->hd_tex != e->hd))
+        tex_release(e);
     if (!e->tex) {
         D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+        int gen = e->mips || e->hd;
         memset(&td, 0, sizeof td);
         td.Width = w; td.Height = h;
-        td.MipLevels = e->mips ? 0 : 1;
+        td.MipLevels = gen ? 0 : 1;
         td.ArraySize = faces;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (e->mips ? D3D11_BIND_RENDER_TARGET : 0);
-        td.MiscFlags = (e->mips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0)
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (gen ? D3D11_BIND_RENDER_TARGET : 0);
+        td.MiscFlags = (gen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0)
                      | (t->cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0);
+        e->tw = w;
+        e->th = h;
+        e->hd_tex = e->hd;
         memset(&sd, 0, sizeof sd);
         sd.Format = td.Format;
         if (t->cube) {
@@ -977,7 +1008,7 @@ static int tex_upload(Tex *e)
     }
     {
         UINT mipcount = 1;
-        if (e->mips) {
+        if (e->mips || e->hd) {
             ID3D11Texture2D_GetDesc(e->tex, &td);
             mipcount = td.MipLevels;
         }
@@ -986,7 +1017,7 @@ static int tex_upload(Tex *e)
                                                   f * mipcount, NULL,
                                                   pix + (size_t)w * h * f, w * 4, 0);
     }
-    if (e->mips)
+    if (e->mips || e->hd)
         ID3D11DeviceContext_GenerateMips(s_ctx, e->srv);
     free(pix);
     return 1;
@@ -998,7 +1029,8 @@ static int tex_wants_mips(const Nv2aTexture *t)
     return t->levels > 1 && min >= 3 && t->width > 1 && t->height > 1;
 }
 
-static ID3D11ShaderResourceView *tex_get(const Nv2aTexture *t)
+/* `hd`: set when the view is a texture pack's image (it has mips). */
+static ID3D11ShaderResourceView *tex_get(const Nv2aTexture *t, int *hd)
 {
     unsigned b;
     int i;
@@ -1036,6 +1068,8 @@ static ID3D11ShaderResourceView *tex_get(const Nv2aTexture *t)
         uint64_t h = tex_guest_hash(t);
         e->checked_frame = s_frame;
         if (h != e->hash || !e->tex) {
+            if (h != e->hash)
+                e->changes++;
             e->hash = h;
             e->key = *t;
             if (!tex_upload(e))
@@ -1043,6 +1077,7 @@ static ID3D11ShaderResourceView *tex_get(const Nv2aTexture *t)
         }
     }
     e->used_frame = s_frame;
+    *hd = e->srv ? e->hd : 0;
     return e->srv;
 }
 
@@ -1308,7 +1343,8 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
         return 1;
     }
     {
-        ID3D11ShaderResourceView *v = tex_get(t);
+        int hd = 0;
+        ID3D11ShaderResourceView *v = tex_get(t, &hd);
         if (!v)
             return 0;
         if (t->cube)
@@ -1319,7 +1355,7 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
         out[1] = rect ? 1.0f / (float)t->height : 1.0f;
         out[2] = 1.0f;
         out[3] = t->cube ? 1.0f : 0.0f;
-        *samp = texture_sampler(t, tex_wants_mips(t));
+        *samp = texture_sampler(t, tex_wants_mips(t) || hd);
         return !t->cube && !tex_wants_mips(t);
     }
 }
@@ -2918,6 +2954,7 @@ int nv2a_d3d11_install(void)
         int v = atoi(e);
         s_aniso = v < 2 ? 0u : v > 16 ? 16u : (UINT)v;
     }
+    s_texpack = tex_pack_init();
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
