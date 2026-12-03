@@ -9026,8 +9026,12 @@ static void bridge_NtProtectVirtualMemory(void)
     uint32_t base_va = base_ptr ? BRIDGE_MEM32(base_ptr) : 0;
     uint32_t size    = size_ptr ? BRIDGE_MEM32(size_ptr) : 0;
     DWORD old = 0;
+    /* The base protection as the console applies it (a read-only page stays
+     * writable: xbox_GuestProtectToHost); the cache modifiers -- NOCACHE,
+     * WRITECOMBINE, same values on both -- pass through as before. */
+    DWORD host_prot = xbox_GuestProtectToHost(new_prot) | (new_prot & 0x700u);
 
-    if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
+    if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, host_prot, &old)) {
         if (old_ptr)
             BRIDGE_MEM32(old_ptr) = (uint32_t)old;
         g_eax = 0;  /* STATUS_SUCCESS */
