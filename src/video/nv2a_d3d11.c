@@ -2627,12 +2627,75 @@ static void be_present_sync(void)
     rt->mem_hash = rt_mem_hash(rt);
 }
 
+/* RECOMP_GPU_SHOT=<file>: while <file> exists, the next presented surface
+ * is written whole, at the internal scale, to <file>-<n>.bmp and <file> is
+ * deleted. The executor's frame dumps read the guest copy, which holds the
+ * native-size image, so they cannot show what scaling did. */
+static void gpu_shot(void)
+{
+    static const char *trig;
+    static int init, n;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE ms;
+    ID3D11Texture2D *st = NULL;
+    uint32_t va, pitch, w, h, y;
+    char path[MAX_PATH];
+    FILE *f;
+    Rt *rt;
+
+    if (!init) {
+        init = 1;
+        trig = getenv("RECOMP_GPU_SHOT");
+        if (trig && !*trig)
+            trig = NULL;
+    }
+    if (!trig || GetFileAttributesA(trig) == INVALID_FILE_ATTRIBUTES)
+        return;
+    DeleteFileA(trig);
+    if (!nv2a_backend_presented(&va, &pitch) || !(rt = rt_find(va)) || !rt->region_w)
+        return;
+    w = rt->region_w * s_scale;
+    h = rt->region_h * s_scale;
+    memset(&td, 0, sizeof td);
+    td.Width = rt->w * s_scale; td.Height = rt->h * s_scale;
+    td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st)))
+        return;
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)rt->tex);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &ms))) {
+        snprintf(path, sizeof path, "%s-%03d.bmp", trig, n++);
+        if ((f = fopen(path, "wb")) != NULL) {
+            uint8_t hdr[54] = {'B', 'M'};
+            uint32_t img = w * h * 4, v;
+            v = 54 + img;  memcpy(hdr + 2, &v, 4);
+            v = 54;        memcpy(hdr + 10, &v, 4);
+            v = 40;        memcpy(hdr + 14, &v, 4);
+            memcpy(hdr + 18, &w, 4);
+            v = (uint32_t)-(int32_t)h; memcpy(hdr + 22, &v, 4);   /* top-down */
+            hdr[26] = 1; hdr[28] = 32;
+            memcpy(hdr + 34, &img, 4);
+            fwrite(hdr, 1, sizeof hdr, f);
+            for (y = 0; y < h; y++)
+                fwrite((const uint8_t *)ms.pData + (size_t)y * ms.RowPitch, 4, w, f);
+            fclose(f);
+            fprintf(stderr, "  [GPU-D3D11] screenshot %s (%ux%u)\n", path, w, h);
+        }
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
+    }
+    ID3D11Texture2D_Release(st);
+}
+
 static void be_flip(void)
 {
     int i;
 
     if (!s_dev)
         return;
+    gpu_shot();
     present();
     s_frame++;
     if ((s_frame % 120) == 0) {
