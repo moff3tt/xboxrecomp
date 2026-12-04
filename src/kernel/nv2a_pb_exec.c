@@ -850,6 +850,9 @@ static void current_render_state(Nv2aRenderState *r)
     r->stencil_zfail     = s_reg[0x0374 / 4];        /* SET_STENCIL_OP_ZFAIL */
     r->stencil_zpass     = s_reg[0x0378 / 4];        /* SET_STENCIL_OP_ZPASS */
     r->w_buffer          = (s_reg[0x0290 / 4] >> 16) & 1;   /* SET_CONTROL0 */
+    r->poly_offset_fill  = s_reg[0x0340 / 4];        /* SET_POLY_OFFSET_FILL_ENABLE */
+    r->poly_offset_factor = reg_f(0x0384);           /* SET_POLYGON_OFFSET_SCALE_FACTOR */
+    r->poly_offset_units = reg_f(0x0388);            /* SET_POLYGON_OFFSET_BIAS */
 }
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
@@ -3376,32 +3379,51 @@ static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float t,
         po[i] = pa[i] + (pb[i] - pa[i]) * t;
 }
 
-/* Signed distance of a vertex in (x*w, y*w, z*w, w) to clip plane `pl`:
- * 0 is w = NV_CLIP_W, 1 the near plane. */
-static float xf_clip_dist(const Nv2aVshOutput *v, int pl)
+/* A vertex being clipped: its position in (x*w, y*w, z*w, w) in double, the
+ * rest of its outputs as they are.
+ *
+ * Double because the positions span far too much for a float: a far
+ * vertex's z*w is z ~1.7e7 times w ~200, about 4e9, where floats step by
+ * 256, so the clip factor t came out a little off; the new vertex then sat
+ * off its triangle's plane -- its w is the near plane's to 1e-4, which on
+ * screen is some 1300 depth units -- and was put back on the near plane by
+ * force, tilting the clipped triangle's depth by a few units across the
+ * screen. JSRF lays dark grime meshes some 7-12 depth units over the walls
+ * of Benten-cho; tilted differently frame to frame as the camera swayed,
+ * the grime lost to its wall now and then and the bare wall flashed
+ * through in pale patches. */
+typedef struct {
+    double P[4];
+    Nv2aVshOutput v;
+} XfClipV;
+
+/* Signed distance of a vertex to clip plane `pl`: 0 is w = NV_CLIP_W, 1 the
+ * near plane. */
+static double xf_clip_dist(const XfClipV *v, int pl)
 {
-    return pl == 0 ? v->pos[3] - NV_CLIP_W : v->pos[2] - s_xf_o[2] * v->pos[3];
+    return pl == 0 ? v->P[3] - (double)NV_CLIP_W : v->P[2] - (double)s_xf_o[2] * v->P[3];
 }
 
 /* Sutherland-Hodgman: clip polygon in[0..n) against plane pl into out. */
-static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
-                        Nv2aVshOutput *out)
+static int xf_clip_poly(const XfClipV *in, int n, int pl, XfClipV *out)
 {
-    int i, m = 0;
+    int i, j, m = 0;
     for (i = 0; i < n; i++) {
-        const Nv2aVshOutput *p = &in[i], *q = &in[(i + 1) % n];
-        float dp = xf_clip_dist(p, pl), dq = xf_clip_dist(q, pl);
-        if (dp >= 0.0f)
+        const XfClipV *p = &in[i], *q = &in[(i + 1) % n];
+        double dp = xf_clip_dist(p, pl), dq = xf_clip_dist(q, pl);
+        if (dp >= 0.0)
             out[m++] = *p;
-        if ((dp >= 0.0f) != (dq >= 0.0f)) {
-            Nv2aVshOutput *v = &out[m++];
-            xf_lerp(p, q, dp / (dp - dq), v);
-            /* Exactly on the plane: at w in the 1e4s the lerp's rounding is
-             * bigger than NV_CLIP_W, and a w <= 0 divides to inf/NaN. */
+        if ((dp >= 0.0) != (dq >= 0.0)) {
+            XfClipV *v = &out[m++];
+            double t = dp / (dp - dq);
+            xf_lerp(&p->v, &q->v, (float)t, &v->v);
+            for (j = 0; j < 4; j++)
+                v->P[j] = p->P[j] + (q->P[j] - p->P[j]) * t;
+            /* Exactly on the plane (a w <= 0 would divide to inf/NaN). */
             if (pl == 0)
-                v->pos[3] = NV_CLIP_W;
+                v->P[3] = (double)NV_CLIP_W;
             else
-                v->pos[2] = s_xf_o[2] * v->pos[3];
+                v->P[2] = (double)s_xf_o[2] * v->P[3];
         }
     }
     return m;
@@ -3412,7 +3434,8 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
 {
     static int near_z = -1;
     const Nv2aVshOutput *in[3];
-    Nv2aVshOutput p0[8], p1[8];
+    XfClipV p0[8], p1[8];
+    Nv2aVshOutput out[8];
     int n = 3, i, j, pl, planes, inside = 1;
 
     if (near_z < 0) {
@@ -3425,25 +3448,25 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
      * xf_clip_dist on the (x*w, y*w, z*w, w) copy); the copies are made only
      * for a triangle that needs clipping, which most do not. */
     for (i = 0; i < 3; i++) {
-        float w = in[i]->pos[3];
+        double w = in[i]->pos[3];
         for (pl = 0; pl < planes; pl++) {
-            float d = pl == 0 ? w - NV_CLIP_W
-                              : in[i]->pos[2] * w - s_xf_o[2] * w;
-            if (d != d || d - d != 0.0f)
+            double d = pl == 0 ? w - (double)NV_CLIP_W
+                               : (double)in[i]->pos[2] * w - (double)s_xf_o[2] * w;
+            if (d != d || d - d != 0.0)
                 return;                       /* not finite: no position at all */
-            if (d < 0.0f)
+            if (d < 0.0)
                 inside = 0;
         }
     }
-    if (!inside)
-        for (i = 0; i < 3; i++) {
-            p0[i] = *in[i];
-            for (j = 0; j < 3; j++)
-                p0[i].pos[j] = in[i]->pos[j] * in[i]->pos[3];
-        }
     if (inside) {
         raster_xf_triangle(a, b, c);
         return;
+    }
+    for (i = 0; i < 3; i++) {
+        p0[i].v = *in[i];
+        p0[i].P[3] = in[i]->pos[3];
+        for (j = 0; j < 3; j++)
+            p0[i].P[j] = (double)in[i]->pos[j] * p0[i].P[3];
     }
     n = xf_clip_poly(p0, n, 0, p1);
     if (planes > 1 && n)
@@ -3455,11 +3478,14 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
         return;
     }
     /* Back to screen space: divide by the (now positive) w. */
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i++) {
+        out[i] = p0[i].v;
         for (j = 0; j < 3; j++)
-            p0[i].pos[j] /= p0[i].pos[3];
+            out[i].pos[j] = (float)(p0[i].P[j] / p0[i].P[3]);
+        out[i].pos[3] = (float)p0[i].P[3];
+    }
     for (i = 1; i + 1 < n; i++)
-        raster_xf_triangle(&p0[0], &p0[i], &p0[i + 1]);
+        raster_xf_triangle(&out[0], &out[i], &out[i + 1]);
 }
 
 /* About 7 MB, so allocated by the first batch that transforms rather than

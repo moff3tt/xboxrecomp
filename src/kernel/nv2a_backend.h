@@ -130,6 +130,12 @@ typedef struct {
      * title's menu can be laid out for it: JSRF's graffiti menu puts every
      * layer at nearly the same z/w and orders them by w. */
     uint32_t w_buffer;
+    /* SET_POLY_OFFSET_FILL_ENABLE, SET_POLYGON_OFFSET_SCALE_FACTOR and _BIAS,
+     * as GL's glPolygonOffset: a filled polygon's depth moves by
+     * factor * its depth slope + units, in depth-buffer units (positive is
+     * farther). Titles keep decals in front of the wall they lie on with it. */
+    uint32_t poly_offset_fill;
+    float    poly_offset_factor, poly_offset_units;
 } Nv2aRenderState;
 
 /* A vertex-program batch handed over untransformed, for a back end that runs
