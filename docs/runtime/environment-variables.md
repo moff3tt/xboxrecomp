@@ -236,7 +236,7 @@ See [xbox_input](../../src/input/README.md).
 | Variable | Default | What it does | Where |
 |---|---|---|---|
 | `RECOMP_KEYBOARD` | off | Keyboard acts as a controller. | `keyboard.c`, `usb_gamepad.c` |
-| `RECOMP_MKB` | off | Keyboard-and-mouse layer; tuned by `RECOMP_MKB_SENS`, `_DZ`, `_ACC`, `_FULL`, `_INVERT_Y`, `_SWAP_STICKS` or an `RECOMP_MKB_INI` file. | `mkb_input.c` |
+| `RECOMP_MKB` | off | Keyboard-and-mouse layer; tuned by `RECOMP_MKB_SENS`, `_DZ`, `_ACC`, `_FULL`, `_INVERT_Y`, `_SWAP_STICKS` or an `RECOMP_MKB_INI` file. `RECOMP_MKB_KEYS=0` leaves keys and mouse buttons to `RECOMP_KEYBOARD`'s bindings and only aims; `RECOMP_MKB_LOOK_HOLD=<key>` (e.g. `mouse3`) aims only while that key or button is held, dropping movement made without it, and hides and holds the pointer only then. | `mkb_input.c` |
 | `RECOMP_KEY_TRACE` | off | Prints the first 40 key-downs. | `keyboard_sdl.c`, `fb_present.c` |
 | `RECOMP_KEY_<CONTROL>` | the map | Rebinds one control of the keyboard pad: `RECOMP_KEY_A=space, mouse1`. Controls: `DPAD_UP` ... `RIGHT_THUMB`, `A` `B` `X` `Y` `BLACK` `WHITE`, `LEFT_TRIGGER`, `RIGHT_TRIGGER`, `LEFT_STICK_UP` ... `RIGHT_STICK_RIGHT`; `none` unbinds. A key named here leaves the control the map gave it. Also `RECOMP_KEY_WALK` (keys that hold the left stick at `RECOMP_KEY_WALK_SCALE`, default 0.5, of full throw) and `RECOMP_KEY_DIAGONAL` (`full` or `round`). | `keyboard.c` |
 | `RECOMP_INPUT_DIAG` | off | Reports whether the input chain is wired. | `usb_gamepad.c` |
