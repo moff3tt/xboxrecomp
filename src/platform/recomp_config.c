@@ -60,6 +60,11 @@ const RecompConfigKey recomp_config_std_keys[] = {
     { "display",  "hor_plus",              "RECOMP_VIDEO_HOR_PLUS", RECOMP_CFG_BOOL, 0, 0, NULL },
     { "input",    "keyboard",              "RECOMP_KEYBOARD",      RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "input",    "keyboard_mouse",        "RECOMP_MKB",           RECOMP_CFG_BOOL, 0, 0,  NULL },
+    /* Mouse aiming (mkb_input.c). */
+    { "mouse",    "look_hold",             "RECOMP_MKB_LOOK_HOLD", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "mouse",    "sensitivity",           "RECOMP_MKB_SENS",      RECOMP_CFG_STRING, 0, 0, NULL },
+    { "mouse",    "invert_y",              "RECOMP_MKB_INVERT_Y",  RECOMP_CFG_BOOL, 0, 0,  NULL },
+    { "mouse",    "smoothing",             "RECOMP_MKB_SMOOTH",    RECOMP_CFG_INT,  0, 500, NULL },
     /* Keyboard bindings (keyboard.c): keys and mouse buttons by name. */
     { "controls", "dpad_up",             "RECOMP_KEY_DPAD_UP",    RECOMP_CFG_STRING, 0, 0, NULL },
     { "controls", "dpad_down",           "RECOMP_KEY_DPAD_DOWN",  RECOMP_CFG_STRING, 0, 0, NULL },

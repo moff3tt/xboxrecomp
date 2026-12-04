@@ -43,6 +43,10 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | `[display] hor_plus` | on/off | `RECOMP_VIDEO_HOR_PLUS` |
 | `[input] keyboard` | on/off | `RECOMP_KEYBOARD` |
 | `[input] keyboard_mouse` | on/off | `RECOMP_MKB` |
+| `[mouse] look_hold` | a key or button name (`mouse3`); empty: always | `RECOMP_MKB_LOOK_HOLD` |
+| `[mouse] sensitivity` | 0.1-100 (1 = default) | `RECOMP_MKB_SENS` |
+| `[mouse] invert_y` | on/off | `RECOMP_MKB_INVERT_Y` |
+| `[mouse] smoothing` | 0-500 ms | `RECOMP_MKB_SMOOTH` |
 | `[controls] a`, `b`, ... (each control: `dpad_up` ... `right_stick_right`), `walk` | key names, comma separated: `space, mouse1`; `none` | `RECOMP_KEY_A` ... `RECOMP_KEY_WALK` |
 | `[controls] walk_scale` | 0-1 | `RECOMP_KEY_WALK_SCALE` |
 | `[controls] diagonal` | round/full | `RECOMP_KEY_DIAGONAL` |
@@ -236,7 +240,7 @@ See [xbox_input](../../src/input/README.md).
 | Variable | Default | What it does | Where |
 |---|---|---|---|
 | `RECOMP_KEYBOARD` | off | Keyboard acts as a controller. | `keyboard.c`, `usb_gamepad.c` |
-| `RECOMP_MKB` | off | Keyboard-and-mouse layer; tuned by `RECOMP_MKB_SENS`, `_DZ`, `_ACC`, `_FULL`, `_INVERT_Y`, `_SWAP_STICKS` or an `RECOMP_MKB_INI` file. `RECOMP_MKB_KEYS=0` leaves keys and mouse buttons to `RECOMP_KEYBOARD`'s bindings and only aims; `RECOMP_MKB_LOOK_HOLD=<key>` (e.g. `mouse3`) aims only while that key or button is held, dropping movement made without it, and hides and holds the pointer only then. | `mkb_input.c` |
+| `RECOMP_MKB` | off | Keyboard-and-mouse layer; tuned by `RECOMP_MKB_SENS`, `_DZ`, `_ACC`, `_FULL`, `_INVERT_Y`, `_SWAP_STICKS` or an `RECOMP_MKB_INI` file. `RECOMP_MKB_KEYS=0` leaves keys and mouse buttons to `RECOMP_KEYBOARD`'s bindings and only aims; `RECOMP_MKB_LOOK_HOLD=<key>` (e.g. `mouse3`) aims only while that key or button is held, dropping movement made without it, and hides and holds the pointer only then. `RECOMP_MKB_SMOOTH=<ms>` averages the aim over that window, so a slow mouse gives a steady push rather than one that flickers to rest between reports. `RECOMP_MKB_TRACE=1` logs what the first 200 active polls drained. | `mkb_input.c` |
 | `RECOMP_KEY_TRACE` | off | Prints the first 40 key-downs. | `keyboard_sdl.c`, `fb_present.c` |
 | `RECOMP_KEY_<CONTROL>` | the map | Rebinds one control of the keyboard pad: `RECOMP_KEY_A=space, mouse1`. Controls: `DPAD_UP` ... `RIGHT_THUMB`, `A` `B` `X` `Y` `BLACK` `WHITE`, `LEFT_TRIGGER`, `RIGHT_TRIGGER`, `LEFT_STICK_UP` ... `RIGHT_STICK_RIGHT`; `none` unbinds. A key named here leaves the control the map gave it. Also `RECOMP_KEY_WALK` (keys that hold the left stick at `RECOMP_KEY_WALK_SCALE`, default 0.5, of full throw) and `RECOMP_KEY_DIAGONAL` (`full` or `round`). | `keyboard.c` |
 | `RECOMP_INPUT_DIAG` | off | Reports whether the input chain is wired. | `usb_gamepad.c` |
