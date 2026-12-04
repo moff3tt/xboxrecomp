@@ -20,7 +20,10 @@ typedef struct {
     uint64_t key;               /* 0: empty */
     char    *path;              /* pack file; NULL in the dump table */
     int      logged;
+    int      state;             /* SLOT_IDLE, _QUEUED or _FAILED (s_q_lock) */
 } Slot;
+
+enum { SLOT_IDLE, SLOT_QUEUED, SLOT_FAILED };
 
 typedef struct {
     Slot    *slot;
@@ -134,9 +137,10 @@ static int widen(const char *path, WCHAR *out, int cap)
     return MultiByteToWideChar(CP_ACP, 0, path, -1, out, cap) > 0;
 }
 
-static uint32_t *png_load(const char *path, uint32_t *w, uint32_t *h)
+/* Decodes with factory `f` (each decoding thread has its own). */
+static uint32_t *png_load_with(IWICImagingFactory *f, const char *path, uint32_t *w,
+                               uint32_t *h)
 {
-    IWICImagingFactory *f = wic();
     IWICBitmapDecoder *dec = NULL;
     IWICBitmapFrameDecode *fr = NULL;
     IWICBitmapSource *src = NULL;
@@ -166,6 +170,11 @@ static uint32_t *png_load(const char *path, uint32_t *w, uint32_t *h)
     if (fr) IWICBitmapFrameDecode_Release(fr);
     if (dec) IWICBitmapDecoder_Release(dec);
     return pix;
+}
+
+static uint32_t *png_load(const char *path, uint32_t *w, uint32_t *h)
+{
+    return png_load_with(wic(), path, w, h);
 }
 
 static int png_save(const char *path, const uint32_t *pix, uint32_t w, uint32_t h)
@@ -308,4 +317,128 @@ void tex_pack_dump(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h)
 int tex_pack_save_png(const char *path, const uint32_t *pix, uint32_t w, uint32_t h)
 {
     return png_save(path, pix, w, h);
+}
+
+/* ── Background decoding ───────────────────────────────────────────────────
+ *
+ * A pack image is a PNG of up to 4096x4096. Decoding one where the title
+ * first draws its texture held up that frame for tens of milliseconds, a
+ * stutter each time new scenery came into view. Worker threads decode
+ * instead; the back end draws the title's own texture meanwhile and
+ * collects finished images once a frame (tex_pack_poll). */
+
+typedef struct Job {
+    uint64_t    key;
+    const char *path;           /* the slot's: never freed or moved */
+    uint32_t   *pix, w, h;
+    struct Job *next;
+} Job;
+
+static SRWLOCK            s_q_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_q_cv = CONDITION_VARIABLE_INIT;
+static Job               *s_todo, *s_todo_tail, *s_done, *s_done_tail;
+static int                s_workers;
+
+static DWORD WINAPI decode_worker(LPVOID unused)
+{
+    IWICImagingFactory *f = NULL;
+    (void)unused;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IWICImagingFactory, (void **)&f)))
+        f = NULL;
+    for (;;) {
+        Job *j;
+        AcquireSRWLockExclusive(&s_q_lock);
+        while (!s_todo)
+            SleepConditionVariableSRW(&s_q_cv, &s_q_lock, INFINITE, 0);
+        j = s_todo;
+        s_todo = j->next;
+        if (!s_todo)
+            s_todo_tail = NULL;
+        ReleaseSRWLockExclusive(&s_q_lock);
+
+        j->pix = f ? png_load_with(f, j->path, &j->w, &j->h) : NULL;
+        j->next = NULL;
+        AcquireSRWLockExclusive(&s_q_lock);
+        if (s_done_tail)
+            s_done_tail->next = j;
+        else
+            s_done = j;
+        s_done_tail = j;
+        ReleaseSRWLockExclusive(&s_q_lock);
+    }
+}
+
+int tex_pack_request(uint64_t key)
+{
+    Slot *s = table_find(&s_pack, key);
+    Job *j;
+    int queued = 0;
+
+    if (!s || !s->path)
+        return 0;
+    AcquireSRWLockExclusive(&s_q_lock);
+    if (s->state == SLOT_QUEUED) {
+        queued = 1;
+    } else if (s->state == SLOT_IDLE && (j = (Job *)calloc(1, sizeof *j)) != NULL) {
+        if (!s_workers) {
+            /* Two, below normal priority: the title's own threads come
+             * first, and two keep up with a level's worth of new images. */
+            int i;
+            for (i = 0; i < 2; i++) {
+                HANDLE th = CreateThread(NULL, 0, decode_worker, NULL, 0, NULL);
+                if (th) {
+                    SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
+                    CloseHandle(th);
+                    s_workers++;
+                }
+            }
+        }
+        j->key = key;
+        j->path = s->path;
+        if (s_todo_tail)
+            s_todo_tail->next = j;
+        else
+            s_todo = j;
+        s_todo_tail = j;
+        s->state = SLOT_QUEUED;
+        queued = 1;
+        WakeConditionVariable(&s_q_cv);
+    }
+    ReleaseSRWLockExclusive(&s_q_lock);
+    return queued;
+}
+
+int tex_pack_poll(uint64_t *key, uint32_t **pix, uint32_t *w, uint32_t *h)
+{
+    Job *j;
+    Slot *s;
+
+    AcquireSRWLockExclusive(&s_q_lock);
+    if ((j = s_done) != NULL) {
+        s_done = j->next;
+        if (!s_done)
+            s_done_tail = NULL;
+        if ((s = table_find(&s_pack, j->key)) != NULL)
+            s->state = j->pix ? SLOT_IDLE : SLOT_FAILED;
+    }
+    ReleaseSRWLockExclusive(&s_q_lock);
+    if (!j)
+        return 0;
+    s = table_find(&s_pack, j->key);
+    if (s && !s->logged) {
+        if (j->pix)
+            fprintf(stderr, "  [TEXPACK] %016llX -> %s (%ux%u)\n",
+                    (unsigned long long)j->key, s->path, j->w, j->h);
+        else
+            fprintf(stderr, "  [TEXPACK] %s: could not read\n", s->path);
+        s->logged = 1;
+    }
+    *key = j->key;
+    *pix = j->pix;
+    *w = j->w;
+    *h = j->h;
+    free(j);
+    return 1;
 }

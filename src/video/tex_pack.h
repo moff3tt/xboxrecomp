@@ -27,6 +27,16 @@ uint64_t tex_pack_key(const uint32_t *pix, uint32_t w, uint32_t h);
 /* The pack's image for `key`, malloc'd B8G8R8A8 rows (free() it), or NULL. */
 uint32_t *tex_pack_find(uint64_t key, uint32_t *w, uint32_t *h);
 
+/* Background decoding, so a first draw never waits for a PNG. Queues the
+ * pack's image for `key` (once, however often it is asked); returns 1 if it
+ * is queued or decoding, 0 if the pack has no such image or it failed. */
+int tex_pack_request(uint64_t key);
+
+/* One finished request, if any: its key and image (malloc'd B8G8R8A8 rows,
+ * free() it; NULL if the file could not be read). Returns 0 when none. A
+ * key is decoded again only if requested again after it was collected. */
+int tex_pack_poll(uint64_t *key, uint32_t **pix, uint32_t *w, uint32_t *h);
+
 /* Writes the image to the dump folder unless this key was written already. */
 void tex_pack_dump(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h);
 
