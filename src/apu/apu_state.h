@@ -546,6 +546,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
 void mcpx_apu_vp_reset(MCPXAPUState *d);
 /* FECTL was written: runs the methods queued while the front end was trapped. */
 void mcpx_apu_fe_resumed(MCPXAPUState *d);
+/* Methods waiting in the trapped front end's queue, and the oldest's. */
+int  mcpx_apu_fe_queued(uint32_t *first_addr, uint32_t *first_val);
 
 /* DSP functions (stubbed) */
 void mcpx_apu_dsp_init(MCPXAPUState *d);

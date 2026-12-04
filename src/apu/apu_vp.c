@@ -668,6 +668,18 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
     ReleaseSRWLockExclusive(&s_fe_lock);
 }
 
+int mcpx_apu_fe_queued(uint32_t *first_addr, uint32_t *first_val)
+{
+    int n;
+
+    AcquireSRWLockShared(&s_fe_lock);
+    n = s_feq_n;
+    *first_addr = n ? s_feq[0][0] : 0;
+    *first_val = n ? s_feq[0][1] : 0;
+    ReleaseSRWLockShared(&s_fe_lock);
+    return n;
+}
+
 /* FECTL was written: if the front end runs again, the methods the title
  * sent while it was trapped run now, in order. */
 void mcpx_apu_fe_resumed(MCPXAPUState *d)
@@ -1800,9 +1812,12 @@ void mcpx_apu_dump_voices(const char *why)
         return;
     memset(seen, 0, sizeof(seen));
     fprintf(stderr, "[APU-DUMP] %s: FECTL=%08X FEDECMETH=%08X FEDECPARAM=%08X"
-            " idle_trap_last=%04X\n", why ? why : "",
+            " FETFORCE1=%08X ISTS=%08X IEN=%08X idle_trap_last=%04X traps=%u\n",
+            why ? why : "",
             d->regs[NV_PAPU_FECTL], d->regs[NV_PAPU_FEDECMETH],
-            d->regs[NV_PAPU_FEDECPARAM], d->vp.idle_trap_last);
+            d->regs[NV_PAPU_FEDECPARAM], d->regs[NV_PAPU_FETFORCE1],
+            d->regs[NV_PAPU_ISTS], d->regs[NV_PAPU_IEN], d->vp.idle_trap_last,
+            (unsigned)apu_irq_stats.traps);
     for (int list = 0; list < 3; list++) {
         uint32_t h = d->regs[voice_list_regs[list].top];
         fprintf(stderr, "[APU-DUMP] list %d top=%04X\n", list, h);
@@ -1859,6 +1874,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         next = voice_list_regs[list].next;
 
         d->regs[current] = d->regs[top];
+        uint16_t prev = 0xFFFF;
 
         for (int i = 0; d->regs[current] != 0xFFFF; i++) {
             if (i >= MCPX_HW_MAX_VOICES) {
@@ -1869,9 +1885,45 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             uint16_t v = (uint16_t)d->regs[current];
             d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
 
-            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
+            /* A voice linked to itself. DirectSound's idle-voice routine
+             * (JSRF sub_001A2E2E) takes a stopped buffer's voices out by
+             * pointing the voice before them past them and linking each to
+             * itself. When the voice before was not the one it took for the
+             * predecessor -- the list and DirectSound's own order had come
+             * apart -- the removed voice stayed reachable, and the walk went
+             * round it for ever: it was the only idle voice the trap ever
+             * reached, the idle voices behind it never reported, and the
+             * title spun waiting on one of them (JSRF froze after minutes of
+             * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
+             * cut out of the list here, as the routine meant; an active one
+             * ends the walk. */
+            if (d->regs[next] == v) {
+                d->regs[next] = 0xFFFF;
+                if (idle) {
+                    static unsigned healed;
+                    AcquireSRWLockExclusive(&s_fe_lock);
+                    if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == v) {
+                        if (prev == 0xFFFF)
+                            d->regs[top] = 0xFFFF;
+                        else
+                            voice_set_mask(d, prev, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                                           0xFFFF);
+                        if (++healed <= 20)
+                            fprintf(stderr, "[APU] list %d: idle voice %04X links to itself"
+                                            " but is still listed after %04X: unlinked (%u)\n",
+                                    list, v, prev, healed);
+                    }
+                    ReleaseSRWLockExclusive(&s_fe_lock);
+                    break;
+                }
+            }
+
+            if (idle) {
                 if (first_idle == 0xFFFF)
                     first_idle = v;
                 if (past_last && next_idle == 0xFFFF)
@@ -1884,6 +1936,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
             if (v == d->vp.idle_trap_last)
                 past_last = true;
+            prev = v;
             d->regs[current] = d->regs[next];
         }
     }
