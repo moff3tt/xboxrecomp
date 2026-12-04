@@ -490,6 +490,44 @@ static ID3D11ShaderResourceView *s_post_srv;
 static uint32_t                  s_post_w, s_post_h;
 static int                       s_texpack;         /* RECOMP_GPU_TEX_PACK / _DUMP */
 static int                       s_cull;
+/* Polygon offset (Nv2aRenderState.poly_offset_*); RECOMP_GPU_POLY_OFFSET=0
+ * ignores it. The units move the depth in the vertex shader (g_vp.w); the
+ * slope term is the rasteriser's slope-scaled bias, one state per value. */
+static int                       s_poly_offset;
+/* RECOMP_GPU_BLEND_ZBIAS=<units>: blended draws that test depth are moved
+ * that many depth-buffer units toward the eye (default 0). A title can lay
+ * a blended layer -- grime, a shadow -- a few units over the surface it
+ * covers, closer than its own float vertex math resolves at that depth:
+ * JSRF's Benten-cho grime sits ~6 units over its walls near z = 16762600
+ * of 16777215, where the vertex program's z moves 5-10 units from frame to
+ * frame as the camera sways, and every so often the grime fell behind the
+ * wall and the bare wall flashed through in pale patches. z is perspective,
+ * so a few units are a fraction of a world unit far off and next to nothing
+ * up close. */
+static float                     s_blend_zbias;
+typedef struct { int cull; float slope; ID3D11RasterizerState *rs; } RsSlope;
+static RsSlope                   s_rs_slope[32];
+static int                       s_rs_slope_n;
+
+static ID3D11RasterizerState *rs_with_slope(int cull, float slope)
+{
+    D3D11_RASTERIZER_DESC r;
+    int i;
+    if (slope == 0.0f)
+        return s_rs[cull];
+    for (i = 0; i < s_rs_slope_n; i++)
+        if (s_rs_slope[i].cull == cull && s_rs_slope[i].slope == slope)
+            return s_rs_slope[i].rs;
+    if (s_rs_slope_n == (int)(sizeof s_rs_slope / sizeof s_rs_slope[0]))
+        return s_rs[cull];
+    ID3D11RasterizerState_GetDesc(s_rs[cull], &r);
+    r.SlopeScaledDepthBias = slope;
+    if (FAILED(ID3D11Device_CreateRasterizerState(s_dev, &r, &s_rs_slope[s_rs_slope_n].rs)))
+        return s_rs[cull];
+    s_rs_slope[s_rs_slope_n].cull = cull;
+    s_rs_slope[s_rs_slope_n].slope = slope;
+    return s_rs_slope[s_rs_slope_n++].rs;
+}
 static int                       s_vsync;
 /* The swap chain was made with ALLOW_TEARING: Present(0) then never waits
  * for the compositor. Without it a flip-model Present(0) blocks the executor
@@ -2726,6 +2764,65 @@ static void rlog_append(const char *line)
     s_rlog_len[s_rlog_cur] += n + 1;
 }
 
+/* RECOMP_GPU_REPLAY_LOG=2 also keeps every CPU-transformed draw's vertices,
+ * written beside the image as <name>.bin: per draw a header of 24 uint32 --
+ * 0x57415244 ("DRAW"), its index in the frame, vertex count, mode, blend,
+ * depth test, func, write, cull enable, cull face, front face, alpha test,
+ * func, ref, stage 0's texture offset, colour mask, stages 0-3's texture
+ * offsets, the combiner's stage program, 3 zero -- then per vertex 29
+ * floats: x, y, z, rhw (surface pixels, as drawn), stages 0-3's s, t, r, q,
+ * d0 and d1 (r, g, b, a) and fog. F9 also writes every texture drawn in the
+ * last frames as tex_<offset>_<w>x<h>.png (level 0, as uploaded). */
+static char  *s_rbin[120];
+static size_t s_rbin_len[120], s_rbin_cap[120];
+static uint32_t s_rbin_draw;
+
+static void rbin_put(const void *data, size_t n)
+{
+    size_t need = s_rbin_len[s_rlog_cur] + n;
+    char *p;
+    if (need > s_rbin_cap[s_rlog_cur]) {
+        size_t cap = need * 2 > (1u << 20) ? need * 2 : (1u << 20);
+        if ((p = (char *)realloc(s_rbin[s_rlog_cur], cap)) == NULL)
+            return;
+        s_rbin[s_rlog_cur] = p;
+        s_rbin_cap[s_rlog_cur] = cap;
+    }
+    memcpy(s_rbin[s_rlog_cur] + s_rbin_len[s_rlog_cur], data, n);
+    s_rbin_len[s_rlog_cur] += n;
+}
+
+static void rbin_draw(const Nv2aBatch *b, int mode)
+{
+    const Nv2aRenderState *rs = b->state;
+    const Nv2aTexture *t0 = mode == 2 ? b->stages[0] : b->texture;
+    uint32_t h[24], i;
+    h[0] = 0x57415244u; h[1] = s_rbin_draw++; h[2] = b->vertices ? b->count : 0;
+    h[3] = (uint32_t)mode; h[4] = rs->blend_enable; h[5] = rs->depth_test_enable;
+    h[6] = rs->depth_func; h[7] = rs->depth_write; h[8] = rs->cull_enable;
+    h[9] = rs->cull_face; h[10] = rs->front_face; h[11] = rs->alpha_test_enable;
+    h[12] = rs->alpha_func; h[13] = rs->alpha_ref; h[14] = t0 ? t0->offset : 0;
+    h[15] = rs->color_mask;
+    for (i = 0; i < 4; i++)
+        h[16 + i] = mode == 2 && b->stages[i] ? b->stages[i]->offset : 0;
+    h[20] = mode == 2 ? b->combiner->stage_program : 0;
+    h[21] = h[22] = h[23] = 0;
+    rbin_put(h, sizeof h);
+    for (i = 0; i < h[2]; i++) {
+        const Nv2aVertex *v = &b->vertices[i];
+        float f[29];
+        f[0] = v->x; f[1] = v->y; f[2] = v->z; f[3] = v->rhw;
+        memcpy(f + 4, v->tex, sizeof v->tex);
+        if (mode != 2) {
+            f[4] = v->u; f[5] = v->v; f[6] = 0.0f; f[7] = 1.0f;
+        }
+        memcpy(f + 20, v->d0, sizeof v->d0);
+        memcpy(f + 24, v->d1, sizeof v->d1);
+        f[28] = v->fog;
+        rbin_put(f, sizeof f);
+    }
+}
+
 /* Hor+ widescreen (RECOMP_VIDEO_HOR_PLUS=1 with RECOMP_VIDEO_WIDESCREEN=1),
  * for a title that draws a 4:3 picture and whose camera the title's own
  * patches widen (JSRF: jsrf_overrides.c). Every draw into a 4:3 surface is
@@ -2773,6 +2870,9 @@ static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
     n = snprintf(line, sizeof line, "  [DRAW] rt=%08X mode=%d n=%u%s blend=%u",
                  s->color_va, mode, b->count, b->program ? " vsh" : "",
                  b->state->blend_enable);
+    if (b->state->poly_offset_fill)
+        n += snprintf(line + n, sizeof line - n, " po=%g/%g", b->state->poly_offset_factor,
+                      b->state->poly_offset_units);
     if (b->vertices) {
         for (i = 0; i < b->count; i++) {
             const Nv2aVertex *v = &b->vertices[i];
@@ -2810,6 +2910,8 @@ static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
         fprintf(stderr, "%s\n", line);
     if (s_replay_log)
         rlog_append(line);
+    if (s_replay_log > 1)
+        rbin_draw(b, mode);
 }
 
 static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -2890,6 +2992,11 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
     cb.vp[2] = s->zeta_format == 1 ? 1.0f / 65536.0f : 1.0f / 16777216.0f;
     cb.vp[3] = s->zeta_format == 1 ? 65535.0f : 16777215.0f;
+    /* Stored depth is zmax - z (zb_get), so z + units is zmax - units. */
+    if (s_poly_offset && rs->poly_offset_fill && zb)
+        cb.vp[3] -= rs->poly_offset_units;
+    if (s_blend_zbias != 0.0f && rs->blend_enable && rs->depth_test_enable && zb)
+        cb.vp[3] += s_blend_zbias;
     cb.alpha[0] = rs->alpha_test_enable ? 1u : 0u;
     cb.alpha[1] = (rs->alpha_func >= 0x200 && rs->alpha_func <= 0x207)
                 ? rs->alpha_func - 0x200 : 7u;
@@ -2971,7 +3078,12 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         ps_check(psv, rt, b);
     }
     set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
-    ID3D11DeviceContext_RSSetState(s_ctx, s_rs[cull]);
+    /* The slope term: factor * the polygon's depth slope per guest pixel. The
+     * rasteriser's slope is per drawn pixel, in stored (reversed) units. */
+    ID3D11DeviceContext_RSSetState(s_ctx,
+        s_poly_offset && rs->poly_offset_fill && zb && rs->poly_offset_factor != 0.0f
+            ? rs_with_slope(cull, -rs->poly_offset_factor * (float)(s_sx > s_sy ? s_sx : s_sy))
+            : s_rs[cull]);
     ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(&bd), bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(&dd),
                                                rs->stencil_ref & 0xFF);
@@ -3428,6 +3540,47 @@ static int              s_replay_n = -1, s_replay_next, s_replay_count;
 static uint32_t         s_replay_w, s_replay_h;
 static const char      *s_replay_dir;
 
+/* RECOMP_GPU_REPLAY_LOG=2: every texture drawn in the replay frames, level
+ * 0 as the GPU has it (a texture pack's image when one is showing). */
+static void replay_save_textures(void)
+{
+    int i, n = 0;
+    for (i = 0; i < MAX_TEX; i++) {
+        Tex *e = &s_tex[i];
+        D3D11_TEXTURE2D_DESC td;
+        ID3D11Texture2D *stg = NULL;
+        D3D11_MAPPED_SUBRESOURCE ms;
+        uint32_t *pix, y;
+        char path[MAX_PATH];
+        if (!e->tex || e->key.cube || s_frame - e->used_frame > (uint32_t)s_replay_n + 2)
+            continue;
+        ID3D11Texture2D_GetDesc(e->tex, &td);
+        td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.MiscFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &stg)))
+            continue;
+        ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)stg, 0, 0, 0, 0,
+                                                  (ID3D11Resource *)e->tex, 0, NULL);
+        if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)stg, 0,
+                                              D3D11_MAP_READ, 0, &ms))) {
+            if ((pix = (uint32_t *)malloc((size_t)td.Width * td.Height * 4)) != NULL) {
+                for (y = 0; y < td.Height; y++)
+                    memcpy(pix + (size_t)y * td.Width,
+                           (const uint8_t *)ms.pData + (size_t)y * ms.RowPitch, td.Width * 4);
+                snprintf(path, sizeof path, "%s\\tex_%08X_%ux%u%s.png", s_replay_dir,
+                         (unsigned)e->key.offset, e->key.width, e->key.height,
+                         e->hd ? "_hd" : "");
+                n += tex_pack_save_png(path, pix, td.Width, td.Height);
+                free(pix);
+            }
+            ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stg, 0);
+        }
+        ID3D11Texture2D_Release(stg);
+    }
+    fprintf(stderr, "  [REPLAY] F9: saved %d textures\n", n);
+}
+
 static void replay_save(void)
 {
     static int set;
@@ -3480,9 +3633,20 @@ static void replay_save(void)
                 fclose(lf);
             }
         }
+        if (s_replay_log > 1 && s_rbin[k] && s_rbin_len[k]) {
+            FILE *bf;
+            snprintf(path, sizeof path, "%s\\%02d_%02d_f%06u.bin", s_replay_dir, set, i,
+                     s_replay_frame[k]);
+            if ((bf = fopen(path, "wb")) != NULL) {
+                fwrite(s_rbin[k], 1, s_rbin_len[k], bf);
+                fclose(bf);
+            }
+        }
     }
     free(row);
     ID3D11Texture2D_Release(st);
+    if (s_replay_log > 1)
+        replay_save_textures();
     fprintf(stderr, "  [REPLAY] F9: saved %d frames (set %d, frames %u-%u) to %s\n", saved,
             set, s_replay_frame[(s_replay_next - s_replay_count + s_replay_n) % s_replay_n],
             s_replay_frame[(s_replay_next - 1 + s_replay_n) % s_replay_n], s_replay_dir);
@@ -3502,7 +3666,7 @@ static void replay_capture(void)
         if (s_replay_n > 120)
             s_replay_n = 120;
         e = getenv("RECOMP_GPU_REPLAY_LOG");
-        s_replay_log = s_replay_n && e && e[0] == '1';
+        s_replay_log = s_replay_n && e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
         if (s_replay_n)
             fprintf(stderr, "  [REPLAY] keeping the last %d frames; F9 saves them to %s\n",
                     s_replay_n, s_replay_dir);
@@ -3544,6 +3708,8 @@ static void replay_capture(void)
     s_rlog_len[s_rlog_cur] = 0;
     if (s_rlog[s_rlog_cur])
         s_rlog[s_rlog_cur][0] = 0;
+    s_rbin_len[s_rlog_cur] = 0;
+    s_rbin_draw = 0;
     if (s_replay_count < s_replay_n)
         s_replay_count++;
     if (xbox_FramebufferWindowTakeReplayRequest() && s_replay_count)
@@ -4008,6 +4174,8 @@ int nv2a_d3d11_install(void)
     }
     s_texpack = tex_pack_init();
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
+    s_poly_offset = !((e = getenv("RECOMP_GPU_POLY_OFFSET")) != NULL && e[0] == '0');
+    s_blend_zbias = (e = getenv("RECOMP_GPU_BLEND_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
     nv2a_backend_register_with_present_sync(&s_backend, be_present_sync);
