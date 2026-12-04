@@ -50,6 +50,10 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | `[controls] a`, `b`, ... (each control: `dpad_up` ... `right_stick_right`), `walk` | key names, comma separated: `space, mouse1`; `none` | `RECOMP_KEY_A` ... `RECOMP_KEY_WALK` |
 | `[controls] walk_scale` | 0-1 | `RECOMP_KEY_WALK_SCALE` |
 | `[controls] diagonal` | round/full | `RECOMP_KEY_DIAGONAL` |
+| `[debug] log_file` | file (empty: none) | `RECOMP_LOG_FILE` |
+| `[debug] screenshot_dir` | folder (empty: none) | `RECOMP_SCREENSHOT_DIR` |
+| `[debug] hitch_ms` | 0-10000 (0: off) | `RECOMP_HITCH_MS` |
+| `[debug] hang_dump` | 0-3600 s (0: off) | `RECOMP_HANG_DUMP` |
 | `[env] NAME` | any | `NAME` as written |
 
 On/off also accepts true/false, yes/no and 1/0. Numbers outside the range are clamped. Unknown keys and invalid values are logged (`[CONFIG]` lines on stderr) and ignored. An empty value keeps the default. When a later feature needs a player setting (anti-aliasing, texture packs), it gets a key here rather than a hardcoded value.
@@ -131,7 +135,7 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_PB_WALK=dma` | off | Walks the pushbuffer as the DMA engine does, which delivers D3D's software-method interrupt. | `nv2a_pb_scan.c` |
 | `RECOMP_NV2A_TRACE` | off | Shows whether `DMA_PUT` moves at all. | `xbox_memory_layout.c` |
 | `RECOMP_PB_REPORT_MS=N` | 10000 | Milliseconds between `[GPU]` reports (minimum 100). | `xbox_memory_layout.c` |
-| `RECOMP_PB_EXEC_VERBOSE` | off | Per-batch trace. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_EXEC_VERBOSE` | off | Per-batch trace, and a `[GPU] draw #n` progress line every 200 draws. | `nv2a_pb_exec.c` |
 | `RECOMP_PB_UNHANDLED_ALL` | top 10 | Lists every method the executor does not model, not only the top ten. | `nv2a_pb_exec.c` |
 | `RECOMP_VBLANK[=paced]` | no vblanks | Raises vblanks: a ~50 Hz tick, or `paced` for the 60 Hz schedule. `0` or empty is off. | `kernel_bridge.c` |
 | `RECOMP_FLIP_PACING[=edge]` | off | Holds each flip to the vblank count. | `nv2a_pb_exec.c` |
@@ -192,6 +196,10 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_GPU_SHOT=<file>` | off | Screenshot at the internal resolution: while `<file>` exists, the next presented frame is written to `<file>-<n>.bmp` and `<file>` is deleted. `RECOMP_FB_DUMP` shows only the native-size copy in guest memory. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_SHOT_LOG=1` | off | With `RECOMP_GPU_SHOT`: logs every draw of the frame the screenshot shows (`[DRAW]` lines: surface, vertex count, screen box and per texture stage its shape, wrap modes, filter and coordinate range; the box and range only for batches transformed on the CPU, `RECOMP_GPU_VSH=0`). | `nv2a_d3d11.c` |
 | `RECOMP_HANG_DUMP=<seconds>` | off | When the D3D11 back end has presented no frame for that long, prints every thread's host call stack as `[HANG]` lines (generated functions are named `sub_<guest address>`, so each guest call chain reads off them; needs the exe's PDB beside it). Fires once per freeze, again only after frames resume. For freezes that come after minutes of play. | `nv2a_d3d11.c` |
+| `RECOMP_STACK_DUMP=<file>` | off | Whenever `<file>` appears, prints every thread's host call stack as `RECOMP_HANG_DUMP` does and deletes `<file>`: what busy threads are doing. | `nv2a_d3d11.c` |
+| `RECOMP_LOG_FILE=<path>` | off | When the process has no stderr of its own (a GUI program started from Explorer), stdout and stderr go to `<path>`; the previous run's log is kept as `<name>.prev.log`. A run whose output is already redirected keeps it. INI `[debug] log_file`. Needs the title to call `recomp_config_open_log()`. | `recomp_config.c` |
+| `RECOMP_SCREENSHOT_DIR=<dir>` | off | F12 always writes `[MARK] n` with the time and frame to the log; with this set it also saves the frame, at the internal resolution, as `<dir>/mark-<date>-<n>.png`. INI `[debug] screenshot_dir`. | `nv2a_d3d11.c`, `fb_present.c` |
+| `RECOMP_HITCH_MS=<ms>` | 0 | Prints `[HITCH]` with the length, time and frame for every flip that comes this long or more after the one before, so a stutter seen while playing can be found in the log. INI `[debug] hitch_ms`. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_POLY_OFFSET=0` | on | Ignores the title's polygon offset (SET_POLY_OFFSET_FILL_ENABLE, SET_POLYGON_OFFSET_SCALE_FACTOR/BIAS): units move the depth in the vertex shader, the slope factor is the rasteriser's slope-scaled bias. |  `nv2a_d3d11.c` |
 | `RECOMP_GPU_BLEND_ZBIAS=<units>` | 0 | Moves blended draws that test depth that many depth-buffer units toward the eye. For a title whose blended layers (grime, shadows) lie closer over a surface than its float vertex math resolves: JSRF's Benten-cho grime, ~6 units over its walls, lost to them now and then as the camera swayed (JSRF sets 8). Depth units are perspective, so a few are a fraction of a world unit far off and next to nothing up close. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_VOLUME_ZBIAS=<units>` | 0 | Moves stencil shadow volumes (depth test on, depth writes off, a stencil op that writes) that many depth-buffer units in the direction that passes their depth test. A volume face lying on the caster's own surface ties with it, and with float depth the tie flipped from frame to frame: JSRF's title flythrough draws its volumes with GEQUAL, and the stair shadows blinked (JSRF sets 4). These draws are left out of `RECOMP_GPU_BLEND_ZBIAS`, which moved them the losing way. | `nv2a_d3d11.c` |

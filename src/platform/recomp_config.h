@@ -66,4 +66,11 @@ int recomp_config_write_default(const char *path, const char *text);
  * working directory (the same place the game's files are resolved from). */
 const char *recomp_config_path(const char *name);
 
+/* RECOMP_LOG_FILE=<path>: when the process has no stderr of its own (a
+ * GUI program started from Explorer or a shortcut), stdout and stderr go to
+ * <path>, and the previous run's log is kept as <path minus .log>.prev.log.
+ * A run whose output is already redirected (run.sh) keeps it. Returns 1 if
+ * the log file was opened. Call after the settings are loaded. */
+int recomp_config_open_log(void);
+
 #endif /* RECOMP_CONFIG_H */

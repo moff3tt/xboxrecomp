@@ -93,6 +93,11 @@ const RecompConfigKey recomp_config_std_keys[] = {
     { "controls", "walk",                "RECOMP_KEY_WALK",       RECOMP_CFG_STRING, 0, 0, NULL },
     { "controls", "walk_scale",          "RECOMP_KEY_WALK_SCALE", RECOMP_CFG_STRING, 0, 0, NULL },
     { "controls", "diagonal",              "RECOMP_KEY_DIAGONAL",   RECOMP_CFG_ENUM, 0, 0, k_diagonal },
+    /* Play-testing: a log file, F12 screenshots, stutter lines. */
+    { "debug",    "log_file",              "RECOMP_LOG_FILE",       RECOMP_CFG_STRING, 0, 0, NULL },
+    { "debug",    "screenshot_dir",        "RECOMP_SCREENSHOT_DIR", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "debug",    "hitch_ms",              "RECOMP_HITCH_MS",       RECOMP_CFG_INT,  0, 10000, NULL },
+    { "debug",    "hang_dump",             "RECOMP_HANG_DUMP",      RECOMP_CFG_INT,  0, 3600, NULL },
 };
 const size_t recomp_config_std_key_count =
     sizeof recomp_config_std_keys / sizeof recomp_config_std_keys[0];
@@ -327,3 +332,52 @@ const char *recomp_config_path(const char *name)
     const char *e = getenv("RECOMP_CONFIG");
     return (e && *e) ? e : name;
 }
+
+/* ── Log file ──────────────────────────────────────────────────────────── */
+
+#ifdef _WIN32
+#include <windows.h>
+#include <time.h>
+
+int recomp_config_open_log(void)
+{
+    const char *path = getenv("RECOMP_LOG_FILE");
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    char prev[1024];
+    size_t n;
+    FILE *f;
+    time_t now;
+    char when[64];
+
+    if (!path || !*path)
+        return 0;
+    /* Output already goes somewhere (a console, a file, a pipe): keep it. */
+    if (err && err != INVALID_HANDLE_VALUE && GetFileType(err) != FILE_TYPE_UNKNOWN)
+        return 0;
+    n = strlen(path);
+    if (n > 4 && !cfg_stricmp(path + n - 4, ".log"))
+        snprintf(prev, sizeof prev, "%.*s.prev.log", (int)(n - 4), path);
+    else
+        snprintf(prev, sizeof prev, "%s.prev", path);
+    MoveFileExA(path, prev, MOVEFILE_REPLACE_EXISTING);
+    /* Created empty, then both streams append: each write lands at the end,
+     * so stdout and stderr interleave in the order they were written. */
+    if ((f = fopen(path, "w")) == NULL)
+        return 0;
+    fclose(f);
+    if (!freopen(path, "a", stderr))
+        return 0;
+    freopen(path, "a", stdout);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    now = time(NULL);
+    strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&now));
+    fprintf(stderr, "[LOG] %s, started %s\n", path, when);
+    return 1;
+}
+#else
+int recomp_config_open_log(void)
+{
+    return 0;
+}
+#endif

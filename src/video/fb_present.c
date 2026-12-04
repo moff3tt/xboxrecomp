@@ -578,6 +578,15 @@ int xbox_FramebufferWindowTakeReplayRequest(void)
     return InterlockedExchange(&s_replay_request, 0) != 0;
 }
 
+/* F12: a mark in the log, and a screenshot with RECOMP_SCREENSHOT_DIR
+ * (nv2a_d3d11.c gpu_shot) -- "something happened here" while playing. */
+static volatile LONG s_mark_request;
+
+int xbox_FramebufferWindowTakeMarkRequest(void)
+{
+    return InterlockedExchange(&s_mark_request, 0) != 0;
+}
+
 static void fb_toggle_fullscreen(HWND h)
 {
     fb_set_fullscreen(h, !s_full);
@@ -596,6 +605,8 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;                       /* auto-repeat of Alt+Enter */
     if (m == WM_KEYDOWN && w == VK_F9 && !(l & (1 << 30)))
         InterlockedExchange(&s_replay_request, 1);
+    if (m == WM_KEYDOWN && w == VK_F12 && !(l & (1 << 30)))
+        InterlockedExchange(&s_mark_request, 1);
     /* With the keyboard as a pad, Alt is a game key (a binding can name
      * it), and Windows' keyboard menu must not take it: a bare Alt (or F10)
      * puts the window in menu mode, where the keys that follow go to a menu

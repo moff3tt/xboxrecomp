@@ -3967,11 +3967,27 @@ static void be_present_sync(void)
 /* RECOMP_GPU_SHOT=<file>: while <file> exists, the next presented surface
  * is written whole, at the internal scale, to <file>-<n>.bmp and <file> is
  * deleted. The executor's frame dumps read the guest copy, which holds the
- * native-size image, so they cannot show what scaling did. */
+ * native-size image, so they cannot show what scaling did.
+ *
+ * F12 (fb_present.c) prints "[MARK] n" with the time and frame, for finding
+ * a moment in the log after playing, and with RECOMP_SCREENSHOT_DIR=<dir>
+ * also saves the frame there as <dir>/mark-<date>-<n>.png. */
+extern int xbox_FramebufferWindowTakeMarkRequest(void);
+static LARGE_INTEGER s_t0;       /* the first flip: times in the log count from it */
+static int s_hitch_skip;         /* a screenshot was saved: the next flip is late by that */
+
+static double run_secs(void)
+{
+    LARGE_INTEGER now, f;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    return s_t0.QuadPart ? (double)(now.QuadPart - s_t0.QuadPart) / (double)f.QuadPart : 0.0;
+}
+
 static void gpu_shot(void)
 {
-    static const char *trig;
-    static int init, n;
+    static const char *trig, *dir;
+    static int init, n, marks;
     D3D11_TEXTURE2D_DESC td;
     D3D11_MAPPED_SUBRESOURCE ms;
     ID3D11Texture2D *st = NULL;
@@ -3979,24 +3995,44 @@ static void gpu_shot(void)
     char path[MAX_PATH];
     FILE *f;
     Rt *rt;
+    int mark = 0;
 
     if (!init) {
         init = 1;
         trig = getenv("RECOMP_GPU_SHOT");
         if (trig && !*trig)
             trig = NULL;
+        dir = getenv("RECOMP_SCREENSHOT_DIR");
+        if (dir && !*dir)
+            dir = NULL;
         s_shot_log = getenv("RECOMP_GPU_SHOT_LOG") != NULL;
     }
-    if (!trig || GetFileAttributesA(trig) == INVALID_FILE_ATTRIBUTES)
-        return;
-    if (s_shot_log && !s_shot_armed) {
-        /* Log the next frame's draws, then shoot it. */
-        s_shot_armed = 1;
-        fprintf(stderr, "  [DRAW] ---- frame start\n");
-        return;
+    if (xbox_FramebufferWindowTakeMarkRequest()) {
+        SYSTEMTIME lt;
+        GetLocalTime(&lt);
+        marks++;
+        fprintf(stderr, "[MARK] %d at %02u:%02u:%02u, %.1f s, frame %u\n", marks,
+                lt.wHour, lt.wMinute, lt.wSecond, run_secs(), (unsigned)s_frame);
+        if (dir) {
+            CreateDirectoryA(dir, NULL);
+            snprintf(path, sizeof path, "%s/mark-%04u%02u%02u-%02u%02u%02u-%d.png", dir,
+                     lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond, marks);
+            mark = 1;
+        }
     }
-    s_shot_armed = 0;
-    DeleteFileA(trig);
+    if (!mark) {
+        if (!trig || GetFileAttributesA(trig) == INVALID_FILE_ATTRIBUTES)
+            return;
+        if (s_shot_log && !s_shot_armed) {
+            /* Log the next frame's draws, then shoot it. */
+            s_shot_armed = 1;
+            fprintf(stderr, "  [DRAW] ---- frame start\n");
+            return;
+        }
+        s_shot_armed = 0;
+        DeleteFileA(trig);
+        snprintf(path, sizeof path, "%s-%03d.bmp", trig, n++);
+    }
     if (!nv2a_backend_presented(&va, &pitch) || !(rt = rt_find(va)) || !rt->region_w)
         return;
     w = rt->region_w * s_sx;
@@ -4018,8 +4054,22 @@ static void gpu_shot(void)
                                                         && s_post_h == td.Height
                                                         ? s_post_tex : rt->tex));
     if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &ms))) {
-        snprintf(path, sizeof path, "%s-%03d.bmp", trig, n++);
-        if ((f = fopen(path, "wb")) != NULL) {
+        if (mark) {
+            /* Opaque: the surface's alpha is whatever the title left there. */
+            uint32_t *pix = (uint32_t *)malloc((size_t)w * h * 4), x;
+            if (pix) {
+                for (y = 0; y < h; y++) {
+                    const uint32_t *row = (const uint32_t *)((const uint8_t *)ms.pData
+                                                             + (size_t)y * ms.RowPitch);
+                    for (x = 0; x < w; x++)
+                        pix[(size_t)y * w + x] = row[x] | 0xFF000000u;
+                }
+                s_hitch_skip = 1;
+                if (tex_pack_save_png(path, pix, w, h))
+                    fprintf(stderr, "[MARK] screenshot %s\n", path);
+                free(pix);
+            }
+        } else if ((f = fopen(path, "wb")) != NULL) {
             uint8_t hdr[54] = {'B', 'M'};
             uint32_t img = w * h * 4, v;
             v = 54 + img;  memcpy(hdr + 2, &v, 4);
@@ -4038,6 +4088,35 @@ static void gpu_shot(void)
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
     }
     ID3D11Texture2D_Release(st);
+}
+
+/* RECOMP_HITCH_MS=<ms>: a flip that comes that long or more after the one
+ * before prints "[HITCH]" with its length, the time and the frame, so a
+ * stutter seen while playing can be found in the log (default 0, off).
+ * Paced to 60 Hz a frame is 16.7 ms; loading screens hitch by design. */
+static void hitch_note(void)
+{
+    static int init;
+    static double limit;
+    static LARGE_INTEGER last, freq;
+    LARGE_INTEGER now;
+
+    if (!init) {
+        const char *e = getenv("RECOMP_HITCH_MS");
+        init = 1;
+        limit = e ? atof(e) : 0.0;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&s_t0);
+    }
+    QueryPerformanceCounter(&now);
+    if (limit > 0.0 && last.QuadPart && !s_hitch_skip) {
+        double ms = (double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        if (ms >= limit)
+            fprintf(stderr, "[HITCH] %.0f ms at %.1f s, frame %u\n", ms, run_secs(),
+                    (unsigned)s_frame);
+    }
+    last = now;
+    s_hitch_skip = 0;
 }
 
 /* RECOMP_HANG_DUMP=<seconds>: when no frame has been presented for that
@@ -4153,6 +4232,10 @@ static void hang_dump_threads(void)
     fflush(stderr);
 }
 
+/* RECOMP_STACK_DUMP=<file>: whenever <file> appears, the same thread
+ * stacks are printed and <file> is deleted -- what busy threads are doing. */
+static const char *s_stack_dump;
+
 static DWORD WINAPI hang_watch(LPVOID arg)
 {
     DWORD secs = (DWORD)(uintptr_t)arg, idle = 0;
@@ -4161,6 +4244,14 @@ static DWORD WINAPI hang_watch(LPVOID arg)
 
     for (;;) {
         Sleep(1000);
+        if (s_stack_dump && GetFileAttributesA(s_stack_dump) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileA(s_stack_dump);
+            fprintf(stderr, "[HANG] on request (frame %ld): thread stacks follow\n",
+                    (long)s_hang_frames);
+            hang_dump_threads();
+        }
+        if (!secs)
+            continue;
         if (s_hang_frames != last) {
             last = s_hang_frames;
             idle = 0;
@@ -4183,7 +4274,12 @@ static void hang_note_frame(void)
         const char *e = getenv("RECOMP_HANG_DUMP");
         int secs = e ? atoi(e) : 0;
         started = 1;
-        if (secs > 0) {
+        s_stack_dump = getenv("RECOMP_STACK_DUMP");
+        if (s_stack_dump && !*s_stack_dump)
+            s_stack_dump = NULL;
+        if (secs < 0)
+            secs = 0;
+        if (secs > 0 || s_stack_dump) {
             HANDLE h = CreateThread(NULL, 0, hang_watch, (LPVOID)(uintptr_t)secs, 0, NULL);
             if (h)
                 CloseHandle(h);
@@ -4199,6 +4295,7 @@ static void be_flip(void)
     if (!s_dev)
         return;
     hang_note_frame();
+    hitch_note();
     present();
     gpu_shot();
     if (s_texpack)
