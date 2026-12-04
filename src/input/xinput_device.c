@@ -62,6 +62,68 @@ static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
 /* The keyboard on port 0 (RECOMP_KEYBOARD=1) comes from keyboard.c, shared
  * with the SDL backend; the GDI window in fb_present.c records the keys. */
 
+/* RECOMP_PAD_MERGE=1: every connected XInput controller drives port 0, for
+ * a single-player title. Windows numbers controllers in the order it found
+ * them, and a remapper (DS4Windows, Steam Input, anything on the ViGEm bus)
+ * adds a virtual pad beside the real one: the pad being held could be slot
+ * 1 while slot 0 sat idle, and the game never reacted. Buttons and triggers
+ * combine; each stick comes from the controller pushing it furthest. */
+static int pad_merge_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PAD_MERGE");
+        on = e && *e && *e != '0';
+    }
+    return on;
+}
+
+static void merge_stick(SHORT *x, SHORT *y, SHORT nx, SHORT ny)
+{
+    long a = (long)*x * *x + (long)*y * *y;
+    long b = (long)nx * nx + (long)ny * ny;
+    if (b > a) {
+        *x = nx;
+        *y = ny;
+    }
+}
+
+static DWORD merged_state(XINPUT_STATE *out)
+{
+    DWORD i, any = 0, packets = 0;
+
+    /* Asking an empty slot is slow (milliseconds on some systems): one that
+     * answered "not connected" is asked again after a second. */
+    static DWORD retry_at[XUSER_MAX_COUNT];
+    DWORD now = GetTickCount();
+
+    memset(out, 0, sizeof *out);
+    for (i = 0; i < XUSER_MAX_COUNT; i++) {
+        XINPUT_STATE s;
+        if (retry_at[i] && (LONG)(now - retry_at[i]) < 0)
+            continue;
+        if (XInputGetState(i, &s) != ERROR_SUCCESS) {
+            retry_at[i] = now + 1000;
+            continue;
+        }
+        retry_at[i] = 0;
+        any = 1;
+        /* Changes whenever any controller's does. */
+        packets += s.dwPacketNumber * (i + 1);
+        out->Gamepad.wButtons |= s.Gamepad.wButtons;
+        if (s.Gamepad.bLeftTrigger > out->Gamepad.bLeftTrigger)
+            out->Gamepad.bLeftTrigger = s.Gamepad.bLeftTrigger;
+        if (s.Gamepad.bRightTrigger > out->Gamepad.bRightTrigger)
+            out->Gamepad.bRightTrigger = s.Gamepad.bRightTrigger;
+        merge_stick(&out->Gamepad.sThumbLX, &out->Gamepad.sThumbLY,
+                    s.Gamepad.sThumbLX, s.Gamepad.sThumbLY);
+        merge_stick(&out->Gamepad.sThumbRX, &out->Gamepad.sThumbRY,
+                    s.Gamepad.sThumbRX, s.Gamepad.sThumbRY);
+    }
+    out->dwPacketNumber = packets;
+    return any ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+}
+
 void xbox_InputInit(void)
 {
     for (DWORD i = 0; i < XBOX_MAX_CONTROLLERS; i++) {
@@ -79,7 +141,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
         return ERROR_DEVICE_NOT_CONNECTED;
 
-    result = XInputGetState(dwPort, &xi_state);
+    result = dwPort == 0 && pad_merge_on() ? merged_state(&xi_state)
+                                           : XInputGetState(dwPort, &xi_state);
     if (result != ERROR_SUCCESS) {
         g_controller_connected[dwPort] = FALSE;
         if (dwPort == 0) {
