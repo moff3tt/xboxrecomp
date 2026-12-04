@@ -704,6 +704,29 @@ static void movie_to_report(const PadMovieInput *in, uint8_t *r)
     }
 }
 
+/* The movie's clock: the title's flips when the pushbuffer executor runs
+ * (RECOMP_PB_EXEC), which is the title's own frame count; otherwise host
+ * time in 60ths of a second, which a title that drops frames drifts from
+ * but which still moves. RECOMP_PAD_CLOCK=flips|time picks one. */
+static uint32_t movie_frame(void)
+{
+    static int use_flips = -1;
+    static unsigned long t0;
+    if (use_flips < 0) {
+        const char *c = getenv("RECOMP_PAD_CLOCK");
+        const char *pb = getenv("RECOMP_PB_EXEC");
+        use_flips = c && *c ? strcmp(c, "time") != 0
+                            : (pb && *pb && strcmp(pb, "0") != 0);
+        t0 = (unsigned long)GetTickCount();
+        fprintf(stderr, "  PAD-MOVIE: clock %s\n",
+                use_flips ? "flips" : "time (60 Hz)");
+        fflush(stderr);
+    }
+    if (use_flips)
+        return nv2a_pb_exec_flip_count();
+    return (uint32_t)(((unsigned long)GetTickCount() - t0) * 3u / 50u);
+}
+
 static void pad_movie_apply(int pad, uint8_t *out)
 {
     uint32_t frame;
@@ -712,7 +735,7 @@ static void pad_movie_apply(int pad, uint8_t *out)
         movie_init();
     if (!s_movie_on && !s_rec_file)
         return;
-    frame = nv2a_pb_exec_flip_count();
+    frame = movie_frame();
     if (s_movie_on && pad < PAD_MOVIE_PADS) {
         PadMovieHooks h = { movie_sync, movie_event, NULL };
         PadMovieInput in;
