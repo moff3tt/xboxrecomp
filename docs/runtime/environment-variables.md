@@ -43,6 +43,9 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | `[display] hor_plus` | on/off | `RECOMP_VIDEO_HOR_PLUS` |
 | `[input] keyboard` | on/off | `RECOMP_KEYBOARD` |
 | `[input] keyboard_mouse` | on/off | `RECOMP_MKB` |
+| `[controls] a`, `b`, ... (each control: `dpad_up` ... `right_stick_right`), `walk` | key names, comma separated: `space, mouse1`; `none` | `RECOMP_KEY_A` ... `RECOMP_KEY_WALK` |
+| `[controls] walk_scale` | 0-1 | `RECOMP_KEY_WALK_SCALE` |
+| `[controls] diagonal` | round/full | `RECOMP_KEY_DIAGONAL` |
 | `[env] NAME` | any | `NAME` as written |
 
 On/off also accepts true/false, yes/no and 1/0. Numbers outside the range are clamped. Unknown keys and invalid values are logged (`[CONFIG]` lines on stderr) and ignored. An empty value keeps the default. When a later feature needs a player setting (anti-aliasing, texture packs), it gets a key here rather than a hardcoded value.

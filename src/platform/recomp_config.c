@@ -40,6 +40,8 @@ static const char *const k_aa[] = {
     "msaa2+post=msaa2+post", "msaa4+post=msaa4+post", "msaa8+post=msaa8+post", NULL
 };
 
+static const char *const k_diagonal[] = { "round=round", "full=full", NULL };
+
 const RecompConfigKey recomp_config_std_keys[] = {
     { "graphics", "renderer",              "RECOMP_GPU",           RECOMP_CFG_ENUM, 0, 0,  k_renderer },
     { "graphics", "resolution_scale",      "RECOMP_GPU_SCALE",     RECOMP_CFG_INT_AUTO, 1, 8, NULL },
@@ -58,6 +60,34 @@ const RecompConfigKey recomp_config_std_keys[] = {
     { "display",  "hor_plus",              "RECOMP_VIDEO_HOR_PLUS", RECOMP_CFG_BOOL, 0, 0, NULL },
     { "input",    "keyboard",              "RECOMP_KEYBOARD",      RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "input",    "keyboard_mouse",        "RECOMP_MKB",           RECOMP_CFG_BOOL, 0, 0,  NULL },
+    /* Keyboard bindings (keyboard.c): keys and mouse buttons by name. */
+    { "controls", "dpad_up",             "RECOMP_KEY_DPAD_UP",    RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "dpad_down",           "RECOMP_KEY_DPAD_DOWN",  RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "dpad_left",           "RECOMP_KEY_DPAD_LEFT",  RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "dpad_right",          "RECOMP_KEY_DPAD_RIGHT", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "start",               "RECOMP_KEY_START",      RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "back",                "RECOMP_KEY_BACK",       RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "left_thumb",          "RECOMP_KEY_LEFT_THUMB", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "right_thumb",         "RECOMP_KEY_RIGHT_THUMB", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "a",                   "RECOMP_KEY_A",          RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "b",                   "RECOMP_KEY_B",          RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "x",                   "RECOMP_KEY_X",          RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "y",                   "RECOMP_KEY_Y",          RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "black",               "RECOMP_KEY_BLACK",      RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "white",               "RECOMP_KEY_WHITE",      RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "left_trigger",        "RECOMP_KEY_LEFT_TRIGGER", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "right_trigger",       "RECOMP_KEY_RIGHT_TRIGGER", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "left_stick_up",       "RECOMP_KEY_LEFT_STICK_UP", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "left_stick_down",     "RECOMP_KEY_LEFT_STICK_DOWN", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "left_stick_left",     "RECOMP_KEY_LEFT_STICK_LEFT", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "left_stick_right",    "RECOMP_KEY_LEFT_STICK_RIGHT", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "right_stick_up",      "RECOMP_KEY_RIGHT_STICK_UP", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "right_stick_down",    "RECOMP_KEY_RIGHT_STICK_DOWN", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "right_stick_left",    "RECOMP_KEY_RIGHT_STICK_LEFT", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "right_stick_right",   "RECOMP_KEY_RIGHT_STICK_RIGHT", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "walk",                "RECOMP_KEY_WALK",       RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "walk_scale",          "RECOMP_KEY_WALK_SCALE", RECOMP_CFG_STRING, 0, 0, NULL },
+    { "controls", "diagonal",              "RECOMP_KEY_DIAGONAL",   RECOMP_CFG_ENUM, 0, 0, k_diagonal },
 };
 const size_t recomp_config_std_key_count =
     sizeof recomp_config_std_keys / sizeof recomp_config_std_keys[0];
