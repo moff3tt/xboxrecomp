@@ -102,6 +102,7 @@ static const char s_hlsl[] =
 "  float4 g_st[4];   /* uv scale, has texture, cube */\n"
 "  uint4  g_ext;     /* w-buffer, sprite-clamp stage mask (gs) */\n"
 "  float4 g_tsz[4];  /* texel grid sprites are clamped to (box_clamp) */\n"
+"  float4 g_ws;      /* Hor+ widescreen: x scale, centre (ndc): hor_plus */\n"
 "};\n"
 "cbuffer Misc : register(b1) { float4 g_clear; float4 g_uvscale; };\n"
 "Texture2D T0 : register(t0); Texture2D T1 : register(t1);\n"
@@ -149,6 +150,7 @@ static const char s_hlsl[] =
 "  float rhw = i.pos.w;\n"
 "  float w = (rhw > 0.0 && rhw < 1e30) ? 1.0 / rhw : 1.0;\n"
 "  float2 ndc = i.pos.xy * g_vp.xy + float2(-1.0, 1.0);\n"
+"  ndc.x = (ndc.x - g_ws.y) * g_ws.x + g_ws.y;\n"
 "  float z = saturate((g_vp.w - i.pos.z) * g_vp.z);\n"
 "  o.p = float4(ndc * w, z * w, w);\n"
 "  o.wz = w;\n"
@@ -443,6 +445,7 @@ typedef struct {
     float    st[4][4];
     uint32_t ext[4];
     float    tsz[4][4];
+    float    ws[4];
 } DrawCB;
 
 typedef struct { float clear[4]; float uvscale[4]; } MiscCB;
@@ -2820,6 +2823,43 @@ static void rbin_draw(const Nv2aBatch *b, int mode)
     }
 }
 
+/* Hor+ widescreen (RECOMP_VIDEO_HOR_PLUS=1 with RECOMP_VIDEO_WIDESCREEN=1),
+ * for a title that draws a 4:3 picture and whose camera the title's own
+ * patches widen (JSRF: jsrf_overrides.c). Every draw into a 4:3 surface is
+ * pressed to 3/4 of its width about the centre; the 16:9 present stretches
+ * it back. 3D then shows the wider view the camera now projects past the
+ * old edges, and 2D keeps its shape in the middle, as a 4:3 HUD in a 16:9
+ * frame. */
+static int s_hor_plus;
+
+static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
+{
+    float x0 = 1e30f, x1 = -1e30f;
+    uint32_t i;
+
+    if (!s_hor_plus || !rt->region_w || !rt->region_h)
+        return 0;
+    /* 4:3 surfaces only: render-to-texture targets keep their mapping. */
+    if ((uint64_t)rt->region_w * rt->aa_sy * 3u != (uint64_t)rt->region_h * rt->aa_sx * 4u)
+        return 0;
+    /* A quad across the whole width -- a fade, a tint, a copy of the frame
+     * -- stays across the whole (16:9) width. */
+    if (b->program) {
+        if (!b->program->has_box)
+            return 1;
+        x0 = b->program->box[0];
+        x1 = b->program->box[2];
+    } else if (b->vertices && b->count <= NV2A_VSH_BOX_MAX) {
+        for (i = 0; i < b->count; i++) {
+            if (b->vertices[i].x < x0) x0 = b->vertices[i].x;
+            if (b->vertices[i].x > x1) x1 = b->vertices[i].x;
+        }
+    } else {
+        return 1;
+    }
+    return !(x0 <= 1.0f && x1 >= (float)rt->region_w - 1.0f);
+}
+
 static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
 {
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
@@ -2945,6 +2985,11 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     cb.ext[0] = rs->w_buffer && zb && (rs->depth_test_enable || rs->depth_write) ? 1u : 0u;
     cb.vp[0] = 2.0f / (float)rt->w;
     cb.vp[1] = -2.0f / (float)rt->h;
+    cb.ws[0] = 1.0f;
+    if (hor_plus_squeeze(rt, b)) {
+        cb.ws[0] = 0.75f;
+        cb.ws[1] = (float)rt->region_w / (float)rt->w - 1.0f;
+    }
     cb.vp[2] = s->zeta_format == 1 ? 1.0f / 65536.0f : 1.0f / 16777216.0f;
     cb.vp[3] = s->zeta_format == 1 ? 65535.0f : 16777215.0f;
     /* Stored depth is zmax - z (zb_get), so z + units is zmax - units. */
@@ -3903,12 +3948,165 @@ static void gpu_shot(void)
     ID3D11Texture2D_Release(st);
 }
 
+/* RECOMP_HANG_DUMP=<seconds>: when no frame has been presented for that
+ * long, prints every thread's host call stack (generated functions are
+ * named sub_<guest address>, so the guest's call chain reads off it), then
+ * waits for frames to resume before it can fire again. dbghelp is loaded
+ * at the dump, so a run without the switch never touches it. */
+#include <tlhelp32.h>
+#include <dbghelp.h>
+
+static volatile LONG s_hang_frames;
+static Nv2aHangHook s_hang_hook;
+
+void nv2a_d3d11_set_hang_hook(Nv2aHangHook fn)
+{
+    s_hang_hook = fn;
+}
+
+typedef BOOL (WINAPI *PfnSymInitialize)(HANDLE, PCSTR, BOOL);
+typedef DWORD (WINAPI *PfnSymSetOptions)(DWORD);
+typedef BOOL (WINAPI *PfnStackWalk64)(DWORD, HANDLE, HANDLE, LPSTACKFRAME64, PVOID,
+                                      PREAD_PROCESS_MEMORY_ROUTINE64,
+                                      PFUNCTION_TABLE_ACCESS_ROUTINE64,
+                                      PGET_MODULE_BASE_ROUTINE64,
+                                      PTRANSLATE_ADDRESS_ROUTINE64);
+typedef BOOL (WINAPI *PfnSymFromAddr)(HANDLE, DWORD64, PDWORD64, PSYMBOL_INFO);
+
+static void hang_dump_threads(void)
+{
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    PfnSymInitialize sym_init;
+    PfnSymSetOptions sym_opts;
+    PfnStackWalk64 walk;
+    PfnSymFromAddr from_addr;
+    PFUNCTION_TABLE_ACCESS_ROUTINE64 fta;
+    PGET_MODULE_BASE_ROUTINE64 gmb;
+    HANDLE proc = GetCurrentProcess(), snap;
+    DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    THREADENTRY32 te;
+    static int sym_ready;
+
+    if (!dh)
+        return;
+    sym_init = (PfnSymInitialize)(void *)GetProcAddress(dh, "SymInitialize");
+    sym_opts = (PfnSymSetOptions)(void *)GetProcAddress(dh, "SymSetOptions");
+    walk = (PfnStackWalk64)(void *)GetProcAddress(dh, "StackWalk64");
+    from_addr = (PfnSymFromAddr)(void *)GetProcAddress(dh, "SymFromAddr");
+    fta = (PFUNCTION_TABLE_ACCESS_ROUTINE64)(void *)GetProcAddress(dh, "SymFunctionTableAccess64");
+    gmb = (PGET_MODULE_BASE_ROUTINE64)(void *)GetProcAddress(dh, "SymGetModuleBase64");
+    if (!sym_init || !sym_opts || !walk || !from_addr || !fta || !gmb)
+        return;
+    if (!sym_ready) {
+        sym_opts(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        sym_ready = sym_init(proc, NULL, TRUE) ? 1 : -1;
+    }
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+    te.dwSize = sizeof te;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        HANDLE th;
+        CONTEXT ctx;
+        STACKFRAME64 sf;
+        int depth;
+
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self)
+            continue;
+        th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                        FALSE, te.th32ThreadID);
+        if (!th)
+            continue;
+        if (SuspendThread(th) == (DWORD)-1) {
+            CloseHandle(th);
+            continue;
+        }
+        memset(&ctx, 0, sizeof ctx);
+        ctx.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(th, &ctx)) {
+            CONTEXT ctx0 = ctx;            /* StackWalk64 unwinds ctx */
+            char top[256] = "";
+            fprintf(stderr, "[HANG] thread %lu:\n", (unsigned long)te.th32ThreadID);
+            memset(&sf, 0, sizeof sf);
+            sf.AddrPC.Offset = ctx.Rip;    sf.AddrPC.Mode = AddrModeFlat;
+            sf.AddrFrame.Offset = ctx.Rbp; sf.AddrFrame.Mode = AddrModeFlat;
+            sf.AddrStack.Offset = ctx.Rsp; sf.AddrStack.Mode = AddrModeFlat;
+            for (depth = 0; depth < 40; depth++) {
+                char buf[sizeof(SYMBOL_INFO) + 256];
+                SYMBOL_INFO *si = (SYMBOL_INFO *)buf;
+                DWORD64 disp = 0;
+                if (!walk(IMAGE_FILE_MACHINE_AMD64, proc, th, &sf, &ctx, NULL, fta, gmb, NULL)
+                    || !sf.AddrPC.Offset)
+                    break;
+                memset(buf, 0, sizeof buf);
+                si->SizeOfStruct = sizeof(SYMBOL_INFO);
+                si->MaxNameLen = 255;
+                if (from_addr(proc, sf.AddrPC.Offset, &disp, si)) {
+                    fprintf(stderr, "[HANG]   %s+0x%llx\n", si->Name, (unsigned long long)disp);
+                    if (depth == 0)
+                        snprintf(top, sizeof top, "%s", si->Name);
+                } else {
+                    fprintf(stderr, "[HANG]   0x%llx\n", (unsigned long long)sf.AddrPC.Offset);
+                }
+            }
+            if (s_hang_hook)
+                s_hang_hook(top, &ctx0);
+        }
+        ResumeThread(th);
+        CloseHandle(th);
+    }
+    CloseHandle(snap);
+    if (s_hang_hook)
+        s_hang_hook(NULL, NULL);
+    fflush(stderr);
+}
+
+static DWORD WINAPI hang_watch(LPVOID arg)
+{
+    DWORD secs = (DWORD)(uintptr_t)arg, idle = 0;
+    LONG last = s_hang_frames;
+    int fired = 0;
+
+    for (;;) {
+        Sleep(1000);
+        if (s_hang_frames != last) {
+            last = s_hang_frames;
+            idle = 0;
+            fired = 0;
+            continue;
+        }
+        if (++idle >= secs && !fired) {
+            fired = 1;
+            fprintf(stderr, "[HANG] no frame for %lu s (frame %ld): thread stacks follow\n",
+                    (unsigned long)idle, (long)last);
+            hang_dump_threads();
+        }
+    }
+}
+
+static void hang_note_frame(void)
+{
+    static int started;
+    if (!started) {
+        const char *e = getenv("RECOMP_HANG_DUMP");
+        int secs = e ? atoi(e) : 0;
+        started = 1;
+        if (secs > 0) {
+            HANDLE h = CreateThread(NULL, 0, hang_watch, (LPVOID)(uintptr_t)secs, 0, NULL);
+            if (h)
+                CloseHandle(h);
+        }
+    }
+    InterlockedIncrement(&s_hang_frames);
+}
+
 static void be_flip(void)
 {
     int i;
 
     if (!s_dev)
         return;
+    hang_note_frame();
     present();
     gpu_shot();
     if (s_texpack)
@@ -3953,6 +4151,7 @@ int nv2a_d3d11_install(void)
         s_scale = v < 1 ? 1u : v > 8 ? 8u : (uint32_t)v;
     }
     s_wide = (e = getenv("RECOMP_VIDEO_WIDESCREEN")) != NULL && strcmp(e, "1") == 0;
+    s_hor_plus = s_wide && (e = getenv("RECOMP_VIDEO_HOR_PLUS")) != NULL && e[0] == '1';
     s_sy = s_scale;
     s_sx = s_wide ? (4u * s_scale + 1u) / 3u : s_scale;    /* nearest to 4/3 */
     if ((e = getenv("RECOMP_GPU_FILTER")) != NULL)
