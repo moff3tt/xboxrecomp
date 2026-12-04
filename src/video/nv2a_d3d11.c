@@ -85,6 +85,7 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void  xbox_FramebufferWindowSetExternalPresent(int on);
 extern void *xbox_FramebufferWindowHandle(void);
 extern void  xbox_DisplayOutputSize(uint32_t *w, uint32_t *h);
+extern int   xbox_FramebufferWindowTakeReplayRequest(void);
 
 /* ── HLSL ──────────────────────────────────────────────────────────────── */
 
@@ -1004,9 +1005,33 @@ typedef struct {
     int hd_tex;                         /* `tex` was made for one (mips) */
     uint32_t tw, th;                    /* `tex`'s size */
     uint32_t changes;                   /* times the title rewrote it */
+    uint64_t pack_key;                  /* its texture pack image, 0: none */
+    int shared;                         /* tex/srv are an Hd's (references) */
     ID3D11Texture2D          *tex;
     ID3D11ShaderResourceView *srv;
 } Tex;
+
+/* Texture pack images on the GPU, by key: every Tex showing the same image
+ * holds a reference to one texture, and a title re-uploading a texture it
+ * showed before gets it back without decoding the PNG again. Kept until
+ * RECOMP_GPU_TEX_PACK_MB (default 2048) of them is exceeded, then the least
+ * recently drawn go first (a Tex still drawing one keeps it alive). */
+#define HD_MAX     4096
+#define HD_BUCKETS 1024
+
+typedef struct {
+    uint64_t key;
+    ID3D11Texture2D          *tex;
+    ID3D11ShaderResourceView *srv;
+    uint32_t w, h, used_frame;
+    uint64_t bytes;
+    int next;                           /* bucket chain, -1 ends */
+} Hd;
+
+static Hd       s_hd[HD_MAX];
+static int      s_hd_bucket[HD_BUCKETS];
+static int      s_hd_free[HD_MAX], s_hd_nfree = -1;
+static uint64_t s_hd_bytes, s_hd_budget;
 
 static Tex s_tex[MAX_TEX];
 static int s_tex_bucket[TEX_BUCKETS];
@@ -1041,6 +1066,153 @@ static void tex_release(Tex *e)
     if (e->tex) ID3D11Texture2D_Release(e->tex);
     e->srv = NULL;
     e->tex = NULL;
+    e->shared = 0;
+}
+
+static void hd_init(void)
+{
+    const char *v = getenv("RECOMP_GPU_TEX_PACK_MB");
+    int i, mb = v ? atoi(v) : 0;
+    for (i = 0; i < HD_BUCKETS; i++)
+        s_hd_bucket[i] = -1;
+    for (i = 0; i < HD_MAX; i++)
+        s_hd_free[i] = HD_MAX - 1 - i;
+    s_hd_nfree = HD_MAX;
+    s_hd_budget = (uint64_t)(mb > 0 ? mb : 2048) << 20;
+}
+
+static unsigned hd_bucket(uint64_t key)
+{
+    return (unsigned)((key ^ (key >> 29)) % HD_BUCKETS);
+}
+
+static Hd *hd_find(uint64_t key)
+{
+    int i;
+    if (s_hd_nfree < 0)
+        return NULL;
+    for (i = s_hd_bucket[hd_bucket(key)]; i >= 0; i = s_hd[i].next)
+        if (s_hd[i].key == key)
+            return &s_hd[i];
+    return NULL;
+}
+
+static void hd_drop(int idx)
+{
+    Hd *d = &s_hd[idx];
+    int *link = &s_hd_bucket[hd_bucket(d->key)];
+    while (*link != idx)
+        link = &s_hd[*link].next;
+    *link = d->next;
+    ID3D11ShaderResourceView_Release(d->srv);
+    ID3D11Texture2D_Release(d->tex);
+    s_hd_bytes -= d->bytes;
+    memset(d, 0, sizeof *d);
+    s_hd_free[s_hd_nfree++] = idx;
+}
+
+/* Least recently drawn first, until `need` more bytes fit the budget (or
+ * the rest were all drawn in the last couple of frames). */
+static void hd_evict(uint64_t need)
+{
+    while (s_hd_bytes + need > s_hd_budget || !s_hd_nfree) {
+        int i, best = -1;
+        for (i = 0; i < HD_MAX; i++)
+            if (s_hd[i].srv && s_frame - s_hd[i].used_frame > 2
+                && (best < 0 || s_hd[i].used_frame < s_hd[best].used_frame))
+                best = i;
+        if (best < 0)
+            return;
+        hd_drop(best);
+    }
+}
+
+/* A finished pack image onto the GPU, with a mip chain (an upscaled image is
+ * minified on screen, and without mips it would shimmer). */
+static void hd_add(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+    uint64_t bytes = (uint64_t)w * h * 4 * 4 / 3;
+    Hd *d;
+    int idx;
+
+    if (s_hd_nfree < 0)
+        hd_init();
+    if (hd_find(key))
+        return;
+    hd_evict(bytes);
+    if (!s_hd_nfree)
+        return;
+    idx = s_hd_free[--s_hd_nfree];
+    d = &s_hd[idx];
+    memset(&td, 0, sizeof td);
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 0;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    memset(&sd, 0, sizeof sd);
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = (UINT)-1;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &d->tex))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)d->tex,
+                                                        &sd, &d->srv))) {
+        if (d->tex) ID3D11Texture2D_Release(d->tex);
+        memset(d, 0, sizeof *d);
+        s_hd_free[s_hd_nfree++] = idx;
+        fprintf(stderr, "  [TEXPACK] no video memory for a %ux%u image\n", w, h);
+        return;
+    }
+    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)d->tex, 0, NULL, pix,
+                                          w * 4, 0);
+    ID3D11DeviceContext_GenerateMips(s_ctx, d->srv);
+    d->key = key;
+    d->w = w;
+    d->h = h;
+    d->bytes = bytes;
+    d->used_frame = s_frame;
+    d->next = s_hd_bucket[hd_bucket(key)];
+    s_hd_bucket[hd_bucket(key)] = idx;
+    s_hd_bytes += bytes;
+}
+
+/* Once a frame: the images the decoders finished, onto the GPU. At most
+ * about 64 MB of pixels a frame (one 4096x4096), so a burst of new images
+ * spreads over frames instead of becoming a stall of its own. */
+static void hd_pump(void)
+{
+    uint64_t key, moved = 0;
+    uint32_t *pix, w, h;
+    while (moved < (64u << 20) && tex_pack_poll(&key, &pix, &w, &h)) {
+        if (pix) {
+            hd_add(key, pix, w, h);
+            moved += (uint64_t)w * h * 4;
+            free(pix);
+        }
+    }
+}
+
+/* Makes `e` draw the pack image `d` (a reference, not a copy). */
+static void tex_share(Tex *e, Hd *d)
+{
+    if (e->tex)
+        tex_release(e);
+    e->tex = d->tex;
+    e->srv = d->srv;
+    ID3D11Texture2D_AddRef(e->tex);
+    ID3D11ShaderResourceView_AddRef(e->srv);
+    e->shared = 1;
+    e->hd = 1;
+    e->hd_tex = 1;
+    e->tw = d->w;
+    e->th = d->h;
+    d->used_frame = s_frame;
 }
 
 /* Frees every texture unused for `age` frames. */
@@ -1096,25 +1268,27 @@ static int tex_upload(Tex *e)
         return 0;
     }
     /* Texture packs (tex_pack.h): dump the image, or draw the pack's in its
-     * place. A replacement gets a mip chain even where the title's texture
-     * has none: an upscaled menu bitmap is minified on screen, and without
-     * mips it would shimmer. A texture the title rewrites often (a movie,
-     * a dynamic map) is not dumped after its first few versions. */
+     * place: at once if it is on the GPU already (Hd), else the title's own
+     * until the decoders have it (tex_get swaps it in). A texture the title
+     * rewrites often (a movie, a dynamic map) is not dumped after its first
+     * few versions. */
     e->hd = 0;
+    e->pack_key = 0;
     if (s_texpack && !t->cube) {
         uint64_t key = tex_pack_key(pix, w, h);
-        uint32_t rw, rh, *rep;
+        Hd *d;
         if (e->changes < 4)
             tex_pack_dump(key, pix, w, h);
-        if ((rep = tex_pack_find(key, &rw, &rh)) != NULL) {
+        if ((d = hd_find(key)) != NULL) {
+            e->pack_key = key;
+            tex_share(e, d);
             free(pix);
-            pix = rep;
-            w = rw;
-            h = rh;
-            e->hd = 1;
+            return 1;
         }
+        if (tex_pack_request(key))
+            e->pack_key = key;
     }
-    if (e->tex && (e->tw != w || e->th != h || e->hd_tex != e->hd))
+    if (e->tex && (e->shared || e->tw != w || e->th != h || e->hd_tex != e->hd))
         tex_release(e);
     if (!e->tex) {
         D3D11_SHADER_RESOURCE_VIEW_DESC sd;
@@ -1194,8 +1368,12 @@ static ID3D11ShaderResourceView *tex_get(const Nv2aTexture *t, int *hd)
             tex_sweep(2);
         if (!s_tex_nfree)
             tex_sweep(0);
-        if (!s_tex_nfree)
+        if (!s_tex_nfree) {
+            static int n;
+            if (n++ < 10)
+                fprintf(stderr, "  [GPU-D3D11] texture cache full (frame %u)\n", s_frame);
             return NULL;
+        }
         i = s_tex_free[--s_tex_nfree];
         e = &s_tex[i];
         memset(e, 0, sizeof *e);
@@ -1217,6 +1395,23 @@ static ID3D11ShaderResourceView *tex_get(const Nv2aTexture *t, int *hd)
             e->key = *t;
             if (!tex_upload(e))
                 tex_release(e);
+        } else if (e->pack_key) {
+            /* Its pack image finished decoding: draw that from now on. */
+            Hd *d = hd_find(e->pack_key);
+            if (d && !e->shared)
+                tex_share(e, d);
+            else if (d)
+                d->used_frame = s_frame;
+        }
+    }
+    if (!e->srv) {
+        /* Drawn untextured (white) this frame. Rare; worth knowing which. */
+        static int n;
+        if (n < 40) {
+            n++;
+            fprintf(stderr, "  [GPU-D3D11] texture %ux%u fmt 0x%X at 0x%08X not available "
+                    "(frame %u)\n", t->width, t->height, (unsigned)t->color,
+                    (unsigned)t->offset, s_frame);
         }
     }
     e->used_frame = s_frame;
@@ -3195,6 +3390,123 @@ static int ensure_chain(void)
     return 1;
 }
 
+/* RECOMP_GPU_REPLAY=<dir>: the last RECOMP_GPU_REPLAY_FRAMES (default 30)
+ * presented frames are kept on the GPU, exactly as shown, and F9 in the
+ * window writes them to <dir>/<set>_<n>_f<frame>.png, oldest first. For glitches
+ * that last a frame or two and come and go: press F9 after seeing one.
+ * Writing them pauses the game for a second or two. */
+static ID3D11Texture2D *s_replay[120];
+static uint32_t         s_replay_frame[120];
+static int              s_replay_n = -1, s_replay_next, s_replay_count;
+static uint32_t         s_replay_w, s_replay_h;
+static const char      *s_replay_dir;
+
+static void replay_save(void)
+{
+    static int set;
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D *st = NULL;
+    uint32_t *row = NULL;
+    int i, saved = 0;
+
+    memset(&td, 0, sizeof td);
+    td.Width = s_replay_w;
+    td.Height = s_replay_h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    CreateDirectoryA(s_replay_dir, NULL);
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st))
+        || (row = (uint32_t *)malloc((size_t)s_replay_w * s_replay_h * 4)) == NULL) {
+        if (st) ID3D11Texture2D_Release(st);
+        return;
+    }
+    set++;
+    for (i = 0; i < s_replay_count; i++) {
+        int k = (s_replay_next - s_replay_count + i + s_replay_n) % s_replay_n;
+        D3D11_MAPPED_SUBRESOURCE ms;
+        char path[MAX_PATH];
+        uint32_t y, x;
+        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st,
+                                         (ID3D11Resource *)s_replay[k]);
+        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &ms)))
+            continue;
+        for (y = 0; y < s_replay_h; y++) {
+            const uint32_t *src = (const uint32_t *)((const uint8_t *)ms.pData + (size_t)y * ms.RowPitch);
+            uint32_t *dst = row + (size_t)y * s_replay_w;
+            for (x = 0; x < s_replay_w; x++)
+                dst[x] = src[x] | 0xFF000000u;
+        }
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
+        snprintf(path, sizeof path, "%s\\%02d_%02d_f%06u.png", s_replay_dir, set, i,
+                 s_replay_frame[k]);
+        saved += tex_pack_save_png(path, row, s_replay_w, s_replay_h);
+    }
+    free(row);
+    ID3D11Texture2D_Release(st);
+    fprintf(stderr, "  [REPLAY] F9: saved %d frames (set %d, frames %u-%u) to %s\n", saved,
+            set, s_replay_frame[(s_replay_next - s_replay_count + s_replay_n) % s_replay_n],
+            s_replay_frame[(s_replay_next - 1 + s_replay_n) % s_replay_n], s_replay_dir);
+}
+
+/* The back buffer just drawn, into the ring; F9 writes the ring out. */
+static void replay_capture(void)
+{
+    ID3D11Texture2D *back = NULL;
+    int i;
+
+    if (s_replay_n < 0) {
+        const char *e = getenv("RECOMP_GPU_REPLAY");
+        s_replay_dir = e && *e ? e : NULL;
+        e = getenv("RECOMP_GPU_REPLAY_FRAMES");
+        s_replay_n = s_replay_dir ? (e && atoi(e) > 0 ? atoi(e) : 30) : 0;
+        if (s_replay_n > 120)
+            s_replay_n = 120;
+        if (s_replay_n)
+            fprintf(stderr, "  [REPLAY] keeping the last %d frames; F9 saves them to %s\n",
+                    s_replay_n, s_replay_dir);
+    }
+    if (!s_replay_n)
+        return;
+    if (s_replay_w != s_bw || s_replay_h != s_bh) {
+        for (i = 0; i < s_replay_n; i++)
+            if (s_replay[i]) {
+                ID3D11Texture2D_Release(s_replay[i]);
+                s_replay[i] = NULL;
+            }
+        s_replay_w = s_bw;
+        s_replay_h = s_bh;
+        s_replay_next = s_replay_count = 0;
+    }
+    if (!s_replay[s_replay_next]) {
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof td);
+        td.Width = s_bw;
+        td.Height = s_bh;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_replay[s_replay_next])))
+            return;
+    }
+    if (FAILED(IDXGISwapChain1_GetBuffer(s_chain, 0, &IID_ID3D11Texture2D, (void **)&back)))
+        return;
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_replay[s_replay_next],
+                                     (ID3D11Resource *)back);
+    ID3D11Texture2D_Release(back);
+    s_replay_frame[s_replay_next] = s_frame;
+    s_replay_next = (s_replay_next + 1) % s_replay_n;
+    if (s_replay_count < s_replay_n)
+        s_replay_count++;
+    if (xbox_FramebufferWindowTakeReplayRequest() && s_replay_count)
+        replay_save();
+}
+
 static void present(void)
 {
     static const float black[4] = {0, 0, 0, 1};
@@ -3284,6 +3596,7 @@ static void present(void)
         ID3D11DeviceContext_Draw(s_ctx, 3, 0);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, none);
     }
+    replay_capture();
     IDXGISwapChain1_Present(s_chain, s_vsync ? 1u : 0u,
                             s_tear_flags ? DXGI_PRESENT_ALLOW_TEARING : 0u);
 }
@@ -3587,6 +3900,8 @@ static void be_flip(void)
     hang_note_frame();
     present();
     gpu_shot();
+    if (s_texpack)
+        hd_pump();
     s_frame++;
     if ((s_frame % 120) == 0) {
         if (s_tex_nfree >= 0)

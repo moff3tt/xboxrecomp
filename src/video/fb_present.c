@@ -570,6 +570,14 @@ static void fb_set_fullscreen(HWND h, int on)
     }
 }
 
+/* F9: asks the D3D11 back end to save its replay frames (RECOMP_GPU_REPLAY). */
+static volatile LONG s_replay_request;
+
+int xbox_FramebufferWindowTakeReplayRequest(void)
+{
+    return InterlockedExchange(&s_replay_request, 0) != 0;
+}
+
 static void fb_toggle_fullscreen(HWND h)
 {
     fb_set_fullscreen(h, !s_full);
@@ -586,6 +594,8 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
+    if (m == WM_KEYDOWN && w == VK_F9 && !(l & (1 << 30)))
+        InterlockedExchange(&s_replay_request, 1);
     switch (m) {
     case WM_ACTIVATEAPP:
         /* Exclusive: the desktop gets its own mode back while another
