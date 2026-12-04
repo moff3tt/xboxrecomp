@@ -505,6 +505,24 @@ static int                       s_poly_offset;
  * so a few units are a fraction of a world unit far off and next to nothing
  * up close. */
 static float                     s_blend_zbias;
+/* RECOMP_GPU_VOLUME_ZBIAS=<units>: stencil shadow volumes (depth test on,
+ * depth writes off, a stencil op that writes) are moved that many units in
+ * the direction that passes their depth test (default 0). A volume whose
+ * faces lie on the caster's own surface ties with it, and on NV2A the tie
+ * resolves the same way every frame (integer depth). Here the float depth
+ * of two different vertex paths decides it, and it flips from frame to
+ * frame: JSRF's title flythrough draws its volumes with GEQUAL, back faces
+ * incrementing and front faces decrementing, and the front faces lying on
+ * the stairs lost the tie on some frames, so the stair shadows blinked.
+ * Such draws are also left out of RECOMP_GPU_BLEND_ZBIAS (they blend
+ * ZERO/ONE), which moved them toward the eye: the losing direction. */
+static float                     s_volume_zbias;
+static int stencil_volume(const Nv2aRenderState *rs)
+{
+    return rs->stencil_enable && rs->depth_test_enable && !rs->depth_write
+        && (rs->stencil_fail != 0x1E00 || rs->stencil_zfail != 0x1E00
+            || rs->stencil_zpass != 0x1E00);
+}
 typedef struct { int cull; float slope; ID3D11RasterizerState *rs; } RsSlope;
 static RsSlope                   s_rs_slope[32];
 static int                       s_rs_slope_n;
@@ -2860,6 +2878,73 @@ static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
     return !(x0 <= 1.0f && x1 >= (float)rt->region_w - 1.0f);
 }
 
+/* RECOMP_GPU_PICK=x,y (render-target pixels, as a RECOMP_GPU_SHOT image
+ * counts them): with RECOMP_GPU_SHOT_LOG, every logged draw is first drawn
+ * again into that one pixel with colour and depth writes off, counting the
+ * samples it covers and the samples that pass the depth test as it stands
+ * before the draw. Prints "[PICK] cover=c pass=p" after the draw's line, so
+ * the draws that fight over a pixel can be read off. */
+static int s_pick[2] = {-1, -1};
+static ID3D11Query *s_pick_q;
+static UINT64 pick_count(const Nv2aBatch *b)
+{
+    UINT64 n = 0;
+    ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)s_pick_q);
+    if (b->program)
+        vsh_draw(b->program);
+    else
+        upload_and_draw(b->vertices, b->count);
+    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_pick_q);
+    while (ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)s_pick_q, &n, sizeof n, 0) == S_FALSE)
+        ;
+    return n;
+}
+static void pick_probe(const Nv2aBatch *b, const D3D11_BLEND_DESC *bd0,
+                       const D3D11_DEPTH_STENCIL_DESC *dd0, UINT sref, const float bf[4],
+                       Rt *rt, Zb *zb, const Nv2aSurface *s)
+{
+    D3D11_BLEND_DESC bd = *bd0;
+    D3D11_DEPTH_STENCIL_DESC dd = *dd0;
+    D3D11_QUERY_DESC qd;
+    D3D11_RECT sc;
+    UINT64 cover, pass;
+
+    (void)zb; (void)s;
+    if (!s_pick_q) {
+        qd.Query = D3D11_QUERY_OCCLUSION; qd.MiscFlags = 0;
+        if (FAILED(ID3D11Device_CreateQuery(s_dev, &qd, &s_pick_q)))
+            return;
+    }
+    if ((UINT)s_pick[0] >= rt->w * s_sx || (UINT)s_pick[1] >= rt->h * s_sy)
+        return;
+    sc.left = s_pick[0]; sc.top = s_pick[1];
+    sc.right = s_pick[0] + 1; sc.bottom = s_pick[1] + 1;
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    bd.RenderTarget[0].RenderTargetWriteMask = 0;
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(&bd), bf, 0xFFFFFFFFu);
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dd.StencilWriteMask = 0;
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(&dd), sref);
+    pass = pick_count(b);
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    dd.StencilEnable = FALSE;
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(&dd), sref);
+    cover = pick_count(b);
+    /* Back to the draw's own state. */
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(bd0), bf, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(dd0), sref);
+    set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
+    if (cover)
+        fprintf(stderr, "  [PICK] cover=%llu pass=%llu z=%u/%X/%u st=%u f%X ref%u m%02X/%02X ops%X/%X/%X cm%X bl%X/%X/%X cull%u/%X\n",
+                (unsigned long long)cover, (unsigned long long)pass,
+                b->state->depth_test_enable, b->state->depth_func, b->state->depth_write,
+                b->state->stencil_enable, b->state->stencil_func, b->state->stencil_ref,
+                b->state->stencil_func_mask, b->state->stencil_write_mask,
+                b->state->stencil_fail, b->state->stencil_zfail, b->state->stencil_zpass,
+                b->state->color_mask, b->state->blend_src, b->state->blend_dst, b->state->blend_eq,
+                b->state->cull_enable, b->state->cull_face);
+}
+
 static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
 {
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
@@ -2995,7 +3080,12 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     /* Stored depth is zmax - z (zb_get), so z + units is zmax - units. */
     if (s_poly_offset && rs->poly_offset_fill && zb)
         cb.vp[3] -= rs->poly_offset_units;
-    if (s_blend_zbias != 0.0f && rs->blend_enable && rs->depth_test_enable && zb)
+    if (stencil_volume(rs) && zb) {
+        /* Toward passing its depth test: farther for GEQUAL/GREATER. */
+        int away = rs->depth_func == 0x204 || rs->depth_func == 0x206;
+        int toward = rs->depth_func == 0x201 || rs->depth_func == 0x203;
+        cb.vp[3] += away ? -s_volume_zbias : toward ? s_volume_zbias : 0.0f;
+    } else if (s_blend_zbias != 0.0f && rs->blend_enable && rs->depth_test_enable && zb)
         cb.vp[3] += s_blend_zbias;
     cb.alpha[0] = rs->alpha_test_enable ? 1u : 0u;
     cb.alpha[1] = (rs->alpha_func >= 0x200 && rs->alpha_func <= 0x207)
@@ -3096,6 +3186,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (cb.ext[1])
         ID3D11DeviceContext_GSSetShader(s_ctx, b->program ? s_gs_cd : s_gs, NULL, 0);
     ID3D11DeviceContext_GSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
+    if (s_shot_armed && s_shot_log && s_pick[0] >= 0)
+        pick_probe(b, &bd, &dd, rs->stencil_ref & 0xFF, bf, rt, zb, s);
     if (b->program)
         vsh_draw(b->program);
     else
@@ -4176,6 +4268,9 @@ int nv2a_d3d11_install(void)
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
     s_poly_offset = !((e = getenv("RECOMP_GPU_POLY_OFFSET")) != NULL && e[0] == '0');
     s_blend_zbias = (e = getenv("RECOMP_GPU_BLEND_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
+    s_volume_zbias = (e = getenv("RECOMP_GPU_VOLUME_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
+    if ((e = getenv("RECOMP_GPU_PICK")) != NULL && sscanf(e, "%d,%d", &s_pick[0], &s_pick[1]) != 2)
+        s_pick[0] = -1;
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
     nv2a_backend_register_with_present_sync(&s_backend, be_present_sync);
