@@ -2701,6 +2701,30 @@ static int be_program_check(const Nv2aVshBatch *vb, const uint32_t *idx,
  * box (CPU-transformed batches) and per texture stage its shape, wrap
  * modes, filter and the batch's coordinate range in texels. */
 static int s_shot_armed, s_shot_log;
+/* RECOMP_GPU_REPLAY_LOG=1: every frame's draw lines are kept with the
+ * replay frames (RECOMP_GPU_REPLAY) and F9 writes them beside each image. */
+static int    s_replay_log;
+static char  *s_rlog[120];
+static size_t s_rlog_len[120], s_rlog_cap[120];
+static int    s_rlog_cur;
+
+static void rlog_append(const char *line)
+{
+    size_t n = strlen(line), need = s_rlog_len[s_rlog_cur] + n + 2;
+    char *p;
+    if (need > s_rlog_cap[s_rlog_cur]) {
+        size_t cap = need * 2 > 65536 ? need * 2 : 65536;
+        if ((p = (char *)realloc(s_rlog[s_rlog_cur], cap)) == NULL)
+            return;
+        s_rlog[s_rlog_cur] = p;
+        s_rlog_cap[s_rlog_cur] = cap;
+    }
+    p = s_rlog[s_rlog_cur] + s_rlog_len[s_rlog_cur];
+    memcpy(p, line, n);
+    p[n] = '\n';
+    p[n + 1] = 0;
+    s_rlog_len[s_rlog_cur] += n + 1;
+}
 
 /* Hor+ widescreen (RECOMP_VIDEO_HOR_PLUS=1 with RECOMP_VIDEO_WIDESCREEN=1),
  * for a title that draws a 4:3 picture and whose camera the title's own
@@ -2782,7 +2806,10 @@ static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
                       t->filter, t->levels, t->rect ? " rect" : "", t->cube ? " cube" : "",
                       u0, v0, u1, v1);
     }
-    fprintf(stderr, "%s\n", line);
+    if (s_shot_armed && s_shot_log)
+        fprintf(stderr, "%s\n", line);
+    if (s_replay_log)
+        rlog_append(line);
 }
 
 static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -2851,7 +2878,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
     cb.flags[3] = (uint32_t)mode;
     cb.ext[1] = s_edge_clamp && mode ? edge : 0u;
-    if (s_shot_armed && s_shot_log)
+    if ((s_shot_armed && s_shot_log) || s_replay_log)
         draw_log(s, b, mode);
     cb.ext[0] = rs->w_buffer && zb && (rs->depth_test_enable || rs->depth_write) ? 1u : 0u;
     cb.vp[0] = 2.0f / (float)rt->w;
@@ -3444,6 +3471,15 @@ static void replay_save(void)
         snprintf(path, sizeof path, "%s\\%02d_%02d_f%06u.png", s_replay_dir, set, i,
                  s_replay_frame[k]);
         saved += tex_pack_save_png(path, row, s_replay_w, s_replay_h);
+        if (s_replay_log && s_rlog[k]) {
+            FILE *lf;
+            snprintf(path, sizeof path, "%s\\%02d_%02d_f%06u.txt", s_replay_dir, set, i,
+                     s_replay_frame[k]);
+            if ((lf = fopen(path, "w")) != NULL) {
+                fputs(s_rlog[k], lf);
+                fclose(lf);
+            }
+        }
     }
     free(row);
     ID3D11Texture2D_Release(st);
@@ -3465,6 +3501,8 @@ static void replay_capture(void)
         s_replay_n = s_replay_dir ? (e && atoi(e) > 0 ? atoi(e) : 30) : 0;
         if (s_replay_n > 120)
             s_replay_n = 120;
+        e = getenv("RECOMP_GPU_REPLAY_LOG");
+        s_replay_log = s_replay_n && e && e[0] == '1';
         if (s_replay_n)
             fprintf(stderr, "  [REPLAY] keeping the last %d frames; F9 saves them to %s\n",
                     s_replay_n, s_replay_dir);
@@ -3501,6 +3539,11 @@ static void replay_capture(void)
     ID3D11Texture2D_Release(back);
     s_replay_frame[s_replay_next] = s_frame;
     s_replay_next = (s_replay_next + 1) % s_replay_n;
+    /* The next frame's draws go in the slot its image will. */
+    s_rlog_cur = s_replay_next;
+    s_rlog_len[s_rlog_cur] = 0;
+    if (s_rlog[s_rlog_cur])
+        s_rlog[s_rlog_cur][0] = 0;
     if (s_replay_count < s_replay_n)
         s_replay_count++;
     if (xbox_FramebufferWindowTakeReplayRequest() && s_replay_count)
