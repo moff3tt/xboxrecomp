@@ -1417,6 +1417,40 @@ static void *mcpx_apu_frame_thread(void *arg)
         apu_deliver_irq(d);
         apu_irq_stats_line();
 
+        /* A front end trapped, or methods queued behind a trap, for more
+         * than two seconds: DirectSound is likely waiting on a voice that
+         * can no longer go idle. Logged once per episode. */
+        {
+            static int64_t since_us;
+            static int reported;
+            uint32_t qa = 0, qv = 0;
+            int queued = mcpx_apu_fe_queued(&qa, &qv);
+            uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+            bool stuck = queued || (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED);
+            int64_t now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+            if (!stuck) {
+                if (reported)
+                    fprintf(stderr, "[APU] front end free again after %lld ms\n",
+                            (long long)((now_us - since_us) / 1000));
+                since_us = 0;
+                reported = 0;
+            } else if (!since_us) {
+                since_us = now_us;
+            } else if (!reported && now_us - since_us > 2000000) {
+                reported = 1;
+                fprintf(stderr, "[APU] front end stuck 2 s: FECTL=%08X FEDECMETH=%08X"
+                                " FEDECPARAM=%08X ISTS=%08X IEN=%08X queued=%d"
+                                " (first %04X=%08X) idle_trap_last=%04X irq_line=%ld\n",
+                        fectl, qatomic_read(&d->regs[NV_PAPU_FEDECMETH]),
+                        qatomic_read(&d->regs[NV_PAPU_FEDECPARAM]),
+                        qatomic_read(&d->regs[NV_PAPU_ISTS]),
+                        qatomic_read(&d->regs[NV_PAPU_IEN]), queued, qa, qv,
+                        d->vp.idle_trap_last,
+                        (long)InterlockedCompareExchange(&s_irq_line, 0, 0));
+                fflush(stderr);
+            }
+        }
+
         /* Let the guest in once per frame.
          *
          * The thread holds d->lock for its whole loop and only drops it inside
