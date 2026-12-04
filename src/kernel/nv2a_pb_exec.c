@@ -4018,6 +4018,22 @@ static int program_batch_on_backend_why(int *why)
     vb.fog_mode = s_gpu.fog_mode;
     vb.fog_param[0] = s_gpu.fog_param[0];
     vb.fog_param[1] = s_gpu.fog_param[1];
+    vb.has_box = 0;
+    if (hi - lo < NV2A_VSH_BOX_MAX) {
+        Nv2aVshOutput o;
+        uint32_t k;
+        vb.box[0] = vb.box[1] = 1e30f;
+        vb.box[2] = vb.box[3] = -1e30f;
+        for (k = lo; k <= hi; k++) {
+            if (!transform_vertex(k, &o))
+                break;
+            if (o.pos[0] < vb.box[0]) vb.box[0] = o.pos[0];
+            if (o.pos[1] < vb.box[1]) vb.box[1] = o.pos[1];
+            if (o.pos[0] > vb.box[2]) vb.box[2] = o.pos[0];
+            if (o.pos[1] > vb.box[3]) vb.box[3] = o.pos[1];
+        }
+        vb.has_box = k > hi;
+    }
     if (!s_backend->program_ready(&vb)) {
         *why = WHY_NOT_READY;
         return 0;

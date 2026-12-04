@@ -193,7 +193,13 @@ typedef struct {
     uint32_t clip_near_z;         /* clip at z = c[59].z as well as w > 0 */
     uint32_t fog_enable, fog_mode;
     float fog_param[2];
+    /* Screen box (x0, y0, x1, y1, surface pixels) of a batch of at most
+     * NV2A_VSH_BOX_MAX vertices, transformed on the CPU as well, so the back
+     * end can tell a full-screen quad (nv2a_d3d11.c hor_plus_squeeze). */
+    uint32_t has_box;
+    float box[4];
 } Nv2aVshBatch;
+#define NV2A_VSH_BOX_MAX 8
 
 typedef struct {
     const Nv2aVertex  *vertices;    /* triangle list: count is a multiple of 3 */

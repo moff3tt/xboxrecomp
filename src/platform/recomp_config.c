@@ -55,6 +55,7 @@ const RecompConfigKey recomp_config_std_keys[] = {
     { "display",  "fullscreen",            "RECOMP_FULLSCREEN",    RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "display",  "window_scale",          "RECOMP_WINDOW_SCALE",  RECOMP_CFG_INT,  1, 8,  NULL },
     { "display",  "widescreen",            "RECOMP_VIDEO_WIDESCREEN", RECOMP_CFG_BOOL, 0, 0, NULL },
+    { "display",  "hor_plus",              "RECOMP_VIDEO_HOR_PLUS", RECOMP_CFG_BOOL, 0, 0, NULL },
     { "input",    "keyboard",              "RECOMP_KEYBOARD",      RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "input",    "keyboard_mouse",        "RECOMP_MKB",           RECOMP_CFG_BOOL, 0, 0,  NULL },
 };

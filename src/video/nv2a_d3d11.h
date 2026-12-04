@@ -7,4 +7,11 @@
  * the framebuffer window opens. Returns 1 when registered. */
 int nv2a_d3d11_install(void);
 
+/* RECOMP_HANG_DUMP: called for each thread after its stack is printed, with
+ * the symbol of its innermost frame and its host CONTEXT (the thread is
+ * suspended), then once with (NULL, NULL) at the end of the dump. For a
+ * title's own diagnostics: what the stuck thread was waiting on. */
+typedef void (*Nv2aHangHook)(const char *top_symbol, const void *context);
+void nv2a_d3d11_set_hang_hook(Nv2aHangHook fn);
+
 #endif
