@@ -4061,7 +4061,8 @@ static void gpu_shot(void)
     char path[MAX_PATH];
     FILE *f;
     Rt *rt;
-    int mark = 0;
+    int mark = 0, req;
+    static int mark_pending;
 
     if (!init) {
         init = 1;
@@ -4073,8 +4074,21 @@ static void gpu_shot(void)
             dir = NULL;
         s_shot_log = getenv("RECOMP_GPU_SHOT_LOG") != NULL;
     }
-    if (xbox_FramebufferWindowTakeMarkRequest()) {
+    req = xbox_FramebufferWindowTakeMarkRequest();
+    if (req && s_shot_log && !mark_pending) {
+        /* With RECOMP_GPU_SHOT_LOG an F12 mark logs the next frame's draws
+         * too, and shoots that frame. */
+        mark_pending = 1;
+        s_shot_armed = 1;
+        fprintf(stderr, "  [DRAW] ---- frame start (mark)\n");
+        return;
+    }
+    if (req || mark_pending) {
         SYSTEMTIME lt;
+        if (mark_pending) {
+            mark_pending = 0;
+            s_shot_armed = 0;
+        }
         GetLocalTime(&lt);
         marks++;
         fprintf(stderr, "[MARK] %d at %02u:%02u:%02u, %.1f s, frame %u\n", marks,
