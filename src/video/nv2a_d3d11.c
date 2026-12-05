@@ -2861,17 +2861,29 @@ static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
     if ((uint64_t)rt->region_w * rt->aa_sy * 3u != (uint64_t)rt->region_h * rt->aa_sx * 4u)
         return 0;
     /* A quad across the whole width -- a fade, a tint, a copy of the frame
-     * -- stays across the whole (16:9) width. */
+     * -- stays across the whole (16:9) width. Such a quad is flat on the
+     * screen: in front of the eye, the same w at every corner. 3D geometry
+     * next to the camera can also reach past both edges, but with w varying
+     * across it (or corners behind the eye): left unpressed it was drawn in
+     * the wrong place, and JSRF's arcade floor strips came and went as the
+     * camera moved (black where they belonged, the floor shifting and
+     * stretching). */
     if (b->program) {
-        if (!b->program->has_box)
+        float w0 = b->program->box_w[0], w1 = b->program->box_w[1];
+        if (!b->program->has_box || !(w0 > 0.0f) || w1 - w0 > w0 * 1e-3f)
             return 1;
         x0 = b->program->box[0];
         x1 = b->program->box[2];
     } else if (b->vertices && b->count <= NV2A_VSH_BOX_MAX) {
+        float r0 = 1e30f, r1 = -1e30f;
         for (i = 0; i < b->count; i++) {
             if (b->vertices[i].x < x0) x0 = b->vertices[i].x;
             if (b->vertices[i].x > x1) x1 = b->vertices[i].x;
+            if (b->vertices[i].rhw < r0) r0 = b->vertices[i].rhw;
+            if (b->vertices[i].rhw > r1) r1 = b->vertices[i].rhw;
         }
+        if (!(r0 > 0.0f) || r1 - r0 > r0 * 1e-3f)
+            return 1;
     } else {
         return 1;
     }

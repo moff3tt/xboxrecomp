@@ -4053,9 +4053,13 @@ static int program_batch_on_backend_why(int *why)
         uint32_t k;
         vb.box[0] = vb.box[1] = 1e30f;
         vb.box[2] = vb.box[3] = -1e30f;
+        vb.box_w[0] = 1e30f;
+        vb.box_w[1] = -1e30f;
         for (k = lo; k <= hi; k++) {
             if (!transform_vertex(k, &o))
                 break;
+            if (o.pos[3] < vb.box_w[0]) vb.box_w[0] = o.pos[3];
+            if (o.pos[3] > vb.box_w[1]) vb.box_w[1] = o.pos[3];
             if (o.pos[0] < vb.box[0]) vb.box[0] = o.pos[0];
             if (o.pos[1] < vb.box[1]) vb.box[1] = o.pos[1];
             if (o.pos[0] > vb.box[2]) vb.box[2] = o.pos[0];
