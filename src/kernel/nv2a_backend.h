@@ -136,6 +136,13 @@ typedef struct {
      * farther). Titles keep decals in front of the wall they lie on with it. */
     uint32_t poly_offset_fill;
     float    poly_offset_factor, poly_offset_units;
+    /* SET_WINDOW_CLIP_TYPE and region 0 of SET_WINDOW_CLIP_HORIZONTAL /
+     * _VERTICAL, raw: min in bits 0-11, max (inclusive) in bits 16-27, in
+     * surface pixels. Type 0 keeps the pixels inside, 1 those outside. A
+     * title can confine a pass to a panel with it: JSRF's character
+     * select draws its left panel's contents larger than the panel and
+     * leaves the window clip to trim them. */
+    uint32_t window_clip_type, window_clip_h, window_clip_v;
 } Nv2aRenderState;
 
 /* A vertex-program batch handed over untransformed, for a back end that runs
@@ -204,6 +211,7 @@ typedef struct {
      * end can tell a full-screen quad (nv2a_d3d11.c hor_plus_squeeze). */
     uint32_t has_box;
     float box[4];
+    float box_w[2];               /* with has_box: least and greatest clip w */
 } Nv2aVshBatch;
 #define NV2A_VSH_BOX_MAX 8
 

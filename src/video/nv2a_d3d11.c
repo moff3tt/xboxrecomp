@@ -2878,13 +2878,54 @@ static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
     return !(x0 <= 1.0f && x1 >= (float)rt->region_w - 1.0f);
 }
 
-/* RECOMP_GPU_PICK=x,y (render-target pixels, as a RECOMP_GPU_SHOT image
+/* The title's window clip (Nv2aRenderState.window_clip_*), as a scissor
+ * inside the surface clip set_target set. Only an inclusive region 0 that
+ * is smaller than the surface clip: titles keep one the size of the screen
+ * the rest of the time (JSRF: 0..639 x 0..479), and under Hor+ that one
+ * must not cut the widened view back to 4:3. A smaller one is pressed like
+ * the draws it confines. RECOMP_GPU_WINDOW_CLIP=0 ignores it. */
+static int s_window_clip = 1;
+static void window_clip(const Nv2aRenderState *rs, const Nv2aSurface *s, const Rt *rt,
+                        int squeezed)
+{
+    uint32_t x0 = rs->window_clip_h & 0xFFFu, x1 = (rs->window_clip_h >> 16) & 0xFFFu;
+    uint32_t y0 = rs->window_clip_v & 0xFFFu, y1 = (rs->window_clip_v >> 16) & 0xFFFu;
+    float fx0, fx1;
+    D3D11_RECT sc;
+
+    if (!s_window_clip || rs->window_clip_type != 0
+        || (!rs->window_clip_h && !rs->window_clip_v) || x1 < x0 || y1 < y0)
+        return;
+    if (x0 <= s->clip_x && y0 <= s->clip_y
+        && x1 + 1 >= s->clip_x + s->width && y1 + 1 >= s->clip_y + s->height)
+        return;
+    fx0 = (float)x0;
+    fx1 = (float)(x1 + 1);
+    if (squeezed) {
+        float c = (float)rt->region_w * 0.5f;
+        fx0 = (fx0 - c) * 0.75f + c;
+        fx1 = (fx1 - c) * 0.75f + c;
+    }
+    if (fx0 < (float)s->clip_x) fx0 = (float)s->clip_x;
+    if (fx1 > (float)(s->clip_x + s->width)) fx1 = (float)(s->clip_x + s->width);
+    if (y0 < s->clip_y) y0 = s->clip_y;
+    if (y1 + 1 > s->clip_y + s->height) y1 = s->clip_y + s->height - 1;
+    sc.left = (LONG)(fx0 * s_sx + 0.5f);
+    sc.right = (LONG)(fx1 * s_sx + 0.5f);
+    sc.top = (LONG)(y0 * s_sy);
+    sc.bottom = (LONG)((y1 + 1) * s_sy);
+    if (sc.right < sc.left) sc.right = sc.left;
+    if (sc.bottom < sc.top) sc.bottom = sc.top;
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+}
+
+/* RECOMP_GPU_PICK=x,y[,w,h] (render-target pixels, as a RECOMP_GPU_SHOT image
  * counts them): with RECOMP_GPU_SHOT_LOG, every logged draw is first drawn
  * again into that one pixel with colour and depth writes off, counting the
  * samples it covers and the samples that pass the depth test as it stands
  * before the draw. Prints "[PICK] cover=c pass=p" after the draw's line, so
  * the draws that fight over a pixel can be read off. */
-static int s_pick[2] = {-1, -1};
+static int s_pick[4] = {-1, -1, 1, 1};   /* x, y, width, height */
 static ID3D11Query *s_pick_q;
 static UINT64 pick_count(const Nv2aBatch *b)
 {
@@ -2918,7 +2959,7 @@ static void pick_probe(const Nv2aBatch *b, const D3D11_BLEND_DESC *bd0,
     if ((UINT)s_pick[0] >= rt->w * s_sx || (UINT)s_pick[1] >= rt->h * s_sy)
         return;
     sc.left = s_pick[0]; sc.top = s_pick[1];
-    sc.right = s_pick[0] + 1; sc.bottom = s_pick[1] + 1;
+    sc.right = s_pick[0] + s_pick[2]; sc.bottom = s_pick[1] + s_pick[3];
     ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
     bd.RenderTarget[0].RenderTargetWriteMask = 0;
     ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(&bd), bf, 0xFFFFFFFFu);
@@ -2955,6 +2996,13 @@ static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
     n = snprintf(line, sizeof line, "  [DRAW] rt=%08X mode=%d n=%u%s blend=%u",
                  s->color_va, mode, b->count, b->program ? " vsh" : "",
                  b->state->blend_enable);
+    if (b->state->window_clip_type
+        || (b->state->window_clip_h & 0xFFFu) > s->clip_x
+        || ((b->state->window_clip_h >> 16) & 0xFFFu) + 1 < s->clip_x + s->width
+        || (b->state->window_clip_v & 0xFFFu) > s->clip_y
+        || ((b->state->window_clip_v >> 16) & 0xFFFu) + 1 < s->clip_y + s->height)
+        n += snprintf(line + n, sizeof line - n, " wclip=%u:%08X/%08X", b->state->window_clip_type,
+                      b->state->window_clip_h, b->state->window_clip_v);
     if (b->state->poly_offset_fill)
         n += snprintf(line + n, sizeof line - n, " po=%g/%g", b->state->poly_offset_factor,
                       b->state->poly_offset_units);
@@ -2967,6 +3015,20 @@ static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
             if (v->y > y1) y1 = v->y;
         }
         n += snprintf(line + n, sizeof line - n, " xy=[%.2f,%.2f]-[%.2f,%.2f]", x0, y0, x1, y1);
+        {
+            float r0 = 1e30f, r1 = -1e30f;
+            for (i = 0; i < b->count; i++) {
+                if (b->vertices[i].rhw < r0) r0 = b->vertices[i].rhw;
+                if (b->vertices[i].rhw > r1) r1 = b->vertices[i].rhw;
+            }
+            float z0 = 1e30f, z1 = -1e30f;
+            for (i = 0; i < b->count; i++) {
+                if (b->vertices[i].z < z0) z0 = b->vertices[i].z;
+                if (b->vertices[i].z > z1) z1 = b->vertices[i].z;
+            }
+            n += snprintf(line + n, sizeof line - n, " rhw=%g..%g z=%g..%g zclip=%g..%g",
+                          r0, r1, z0, z1, b->state->depth_min, b->state->depth_max);
+        }
     }
     for (st = 0; st < 4 && n < (int)sizeof line - 160; st++) {
         const Nv2aTexture *t = mode == 2 ? b->stages[st] : st == 0 ? b->texture : NULL;
@@ -3168,6 +3230,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         ps_check(psv, rt, b);
     }
     set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
+    window_clip(rs, s, rt, cb.ws[0] != 1.0f);
     /* The slope term: factor * the polygon's depth slope per guest pixel. The
      * rasteriser's slope is per drawn pixel, in stored (reversed) units. */
     ID3D11DeviceContext_RSSetState(s_ctx,
@@ -3187,7 +3250,10 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         ID3D11DeviceContext_GSSetShader(s_ctx, b->program ? s_gs_cd : s_gs, NULL, 0);
     ID3D11DeviceContext_GSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
     if (s_shot_armed && s_shot_log && s_pick[0] >= 0)
+    {
         pick_probe(b, &bd, &dd, rs->stencil_ref & 0xFF, bf, rt, zb, s);
+        window_clip(rs, s, rt, cb.ws[0] != 1.0f);
+    }
     if (b->program)
         vsh_draw(b->program);
     else
@@ -4366,7 +4432,9 @@ int nv2a_d3d11_install(void)
     s_poly_offset = !((e = getenv("RECOMP_GPU_POLY_OFFSET")) != NULL && e[0] == '0');
     s_blend_zbias = (e = getenv("RECOMP_GPU_BLEND_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
     s_volume_zbias = (e = getenv("RECOMP_GPU_VOLUME_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
-    if ((e = getenv("RECOMP_GPU_PICK")) != NULL && sscanf(e, "%d,%d", &s_pick[0], &s_pick[1]) != 2)
+    if ((e = getenv("RECOMP_GPU_WINDOW_CLIP")) != NULL && e[0] == '0')
+        s_window_clip = 0;
+    if ((e = getenv("RECOMP_GPU_PICK")) != NULL && sscanf(e, "%d,%d,%d,%d", &s_pick[0], &s_pick[1], &s_pick[2], &s_pick[3]) < 2)
         s_pick[0] = -1;
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
