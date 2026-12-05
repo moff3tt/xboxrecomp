@@ -4062,6 +4062,73 @@ static double run_secs(void)
     return s_t0.QuadPart ? (double)(now.QuadPart - s_t0.QuadPart) / (double)f.QuadPart : 0.0;
 }
 
+/* RECOMP_GPU_PICK=black (debug): an F12 mark aims the pick at the frame on
+ * screen's pure-black pixels (colour 0, what a clear leaves where nothing
+ * drew) in its lower two thirds -- a 64x64 box round their median -- so a
+ * passing hole in the scene can be probed without knowing where it will be. */
+static int s_pick_black;
+static void pick_black(void)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE ms;
+    ID3D11Texture2D *st = NULL;
+    uint32_t va, pitch, w, h, x, y, n = 0;
+    uint32_t *hx, *hy;
+    Rt *rt;
+
+    if (!nv2a_backend_presented(&va, &pitch) || !(rt = rt_find(va)) || !rt->region_w)
+        return;
+    w = rt->region_w * s_sx;
+    h = rt->region_h * s_sy;
+    memset(&td, 0, sizeof td);
+    td.Width = rt->w * s_sx; td.Height = rt->h * s_sy;
+    td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    hx = (uint32_t *)calloc(w, sizeof *hx);
+    hy = (uint32_t *)calloc(h, sizeof *hy);
+    if (!hx || !hy || FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st))) {
+        free(hx); free(hy);
+        return;
+    }
+    rt_resolve(rt);
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)rt->tex);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &ms))) {
+        for (y = h / 3; y < h; y++) {
+            const uint32_t *row = (const uint32_t *)((const uint8_t *)ms.pData
+                                                     + (size_t)y * ms.RowPitch);
+            for (x = 0; x < w; x++)
+                if (!(row[x] & 0xFFFFFFu)) {
+                    hx[x]++;
+                    hy[y]++;
+                    n++;
+                }
+        }
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
+    }
+    ID3D11Texture2D_Release(st);
+    if (n >= 64) {
+        uint32_t acc = 0, mx = 0, my = 0;
+        for (x = 0; x < w && acc < n / 2; x++)
+            acc += hx[x];
+        mx = x;
+        for (acc = 0, y = 0; y < h && acc < n / 2; y++)
+            acc += hy[y];
+        my = y;
+        s_pick[0] = (int)(mx > 32 ? mx - 32 : 0);
+        s_pick[1] = (int)(my > 32 ? my - 32 : 0);
+        s_pick[2] = s_pick[3] = 64;
+        fprintf(stderr, "  [PICK] black pixels: %u, probing %d,%d 64x64\n", n, s_pick[0], s_pick[1]);
+    } else {
+        s_pick[0] = -1;
+        fprintf(stderr, "  [PICK] black pixels: %u, no probe\n", n);
+    }
+    free(hx);
+    free(hy);
+}
+
 static void gpu_shot(void)
 {
     static const char *trig, *dir;
@@ -4091,6 +4158,8 @@ static void gpu_shot(void)
         /* With RECOMP_GPU_SHOT_LOG an F12 mark logs the next frame's draws
          * too, and shoots that frame. */
         mark_pending = 1;
+        if (s_pick_black)
+            pick_black();
         s_shot_armed = 1;
         fprintf(stderr, "  [DRAW] ---- frame start (mark)\n");
         return;
@@ -4460,7 +4529,8 @@ int nv2a_d3d11_install(void)
     s_volume_zbias = (e = getenv("RECOMP_GPU_VOLUME_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
     if ((e = getenv("RECOMP_GPU_WINDOW_CLIP")) != NULL && e[0] == '0')
         s_window_clip = 0;
-    if ((e = getenv("RECOMP_GPU_PICK")) != NULL && sscanf(e, "%d,%d,%d,%d", &s_pick[0], &s_pick[1], &s_pick[2], &s_pick[3]) < 2)
+    s_pick_black = (e = getenv("RECOMP_GPU_PICK")) != NULL && strcmp(e, "black") == 0;
+    if (!s_pick_black && (e = getenv("RECOMP_GPU_PICK")) != NULL && sscanf(e, "%d,%d,%d,%d", &s_pick[0], &s_pick[1], &s_pick[2], &s_pick[3]) < 2)
         s_pick[0] = -1;
     s_vsync = (e = getenv("RECOMP_PRESENT_VSYNC")) != NULL && e[0] == '1';
     xbox_FramebufferWindowSetExternalPresent(1);
