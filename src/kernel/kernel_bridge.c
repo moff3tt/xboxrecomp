@@ -2457,6 +2457,17 @@ static void bridge_AvSetDisplayMode(void)
          * framebuffer. Resolving once here is the fix; resolving in each
          * caller is how there came to be two of them disagreeing. */
         xbox_SetDisplayFramebuffer(fb_va, pitch);
+
+        /* And how wide that display is, so the executor can tell the frame
+         * from an off-screen target bigger than it. The 32-bit formats
+         * (A8R8G8B8 / X8R8G8B8, swizzled or linear) are 4 bytes a pixel;
+         * the rest a title can scan out are 16-bit. */
+        {
+            extern void nv2a_pb_set_display_width(uint32_t);
+            uint32_t f = format & 0xFF;
+            uint32_t bpp = (f == 0x06 || f == 0x07 || f == 0x12 || f == 0x1E) ? 4 : 2;
+            nv2a_pb_set_display_width(pitch / bpp);
+        }
     }
     xbox_AvSetDisplayMode(XBOX_TO_NATIVE(addr), step, mode, format, pitch, fb);
     g_eax = 0;

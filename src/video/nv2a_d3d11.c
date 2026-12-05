@@ -2998,7 +2998,7 @@ static void pick_probe(const Nv2aBatch *b, const D3D11_BLEND_DESC *bd0,
                 b->state->cull_enable, b->state->cull_face);
 }
 
-static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
+static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode, int sq)
 {
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
     char line[1024];
@@ -3008,6 +3008,12 @@ static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode)
     n = snprintf(line, sizeof line, "  [DRAW] rt=%08X mode=%d n=%u%s blend=%u",
                  s->color_va, mode, b->count, b->program ? " vsh" : "",
                  b->state->blend_enable);
+    n += snprintf(line + n, sizeof line - n, " clip=%ux%u@%u,%u%s", s->width, s->height,
+                  s->clip_x, s->clip_y, sq ? " SQ" : "");
+    if (b->program && b->program->has_box)
+        n += snprintf(line + n, sizeof line - n, " box=[%.1f,%.1f]-[%.1f,%.1f] w=%g..%g",
+                      b->program->box[0], b->program->box[1], b->program->box[2],
+                      b->program->box[3], b->program->box_w[0], b->program->box_w[1]);
     if (b->state->window_clip_type
         || (b->state->window_clip_h & 0xFFFu) > s->clip_x
         || ((b->state->window_clip_h >> 16) & 0xFFFu) + 1 < s->clip_x + s->width
@@ -3140,7 +3146,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     cb.flags[3] = (uint32_t)mode;
     cb.ext[1] = s_edge_clamp && mode ? edge : 0u;
     if ((s_shot_armed && s_shot_log) || s_replay_log)
-        draw_log(s, b, mode);
+        draw_log(s, b, mode, hor_plus_squeeze(rt, b));
     cb.ext[0] = rs->w_buffer && zb && (rs->depth_test_enable || rs->depth_write) ? 1u : 0u;
     cb.vp[0] = 2.0f / (float)rt->w;
     cb.vp[1] = -2.0f / (float)rt->h;

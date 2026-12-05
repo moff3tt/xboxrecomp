@@ -626,11 +626,40 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
 
 static uint32_t surface_bpp(void);
 
+/* Width in pixels of the mode the title asked the display for
+ * (AvSetDisplayMode), 0 until it has. */
+static uint32_t s_display_w;
+
+void nv2a_pb_set_display_width(uint32_t w)
+{
+    s_display_w = w;
+}
+
+/* Is a surface this wide one the display could be showing? The frame, or a
+ * supersampled frame, is a whole multiple of the display's width; an
+ * off-screen target is whatever size it needs. */
+static int display_shaped(uint32_t w)
+{
+    return s_display_w && w && w % s_display_w == 0 && w / s_display_w <= 4;
+}
+
 static void note_drawn(void)
 {
-    if (!s_gpu.drawn_stale && s_gpu.drawn_offset
-        && s_gpu.clip_w * s_gpu.clip_h < s_gpu.drawn_w * s_gpu.drawn_h)
-        return;
+    /* Which surface since the last flip is the frame: one shaped like the
+     * display beats one that is not, and between two alike the bigger wins.
+     * Size alone was the rule first (fcea264: Burnout 3 draws 128x128 shadow
+     * maps after its scene), but JSRF's graffiti picker composes its designs
+     * into a 1024x1024 work image after the 640x480 menu, and the window
+     * showed the work image instead of the menu. */
+    if (!s_gpu.drawn_stale && s_gpu.drawn_offset) {
+        int cur = display_shaped(s_gpu.clip_w);
+        int had = display_shaped(s_gpu.drawn_w);
+        if (had && !cur)
+            return;
+        if (had == cur
+            && s_gpu.clip_w * s_gpu.clip_h < s_gpu.drawn_w * s_gpu.drawn_h)
+            return;
+    }
     s_gpu.drawn_stale = 0;
     s_gpu.drawn_offset = s_gpu.color_offset;
     s_gpu.drawn_pitch = s_gpu.pitch;
