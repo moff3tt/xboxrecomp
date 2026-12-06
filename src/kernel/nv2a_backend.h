@@ -296,4 +296,15 @@ int nv2a_backend_presented(uint32_t *color_va, uint32_t *pitch);
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 
+/* GPU progress (xbox_memory_layout.c): a count bumped whenever the executor
+ * acknowledges a PFB flush, advances DMA_GET or writes a semaphore release.
+ * A hand-written replacement for a D3D GPU-wait loop reads it before testing
+ * its condition and, if it must keep waiting, sleeps in
+ * nv2a_gpu_progress_wait(seen, ms) until the count moves or ms pass, instead
+ * of spinning a host core. RECOMP_GPU_WAIT=spin makes the wait a plain
+ * yield. */
+uint32_t nv2a_gpu_progress(void);
+void     nv2a_gpu_progress_bump(void);
+void     nv2a_gpu_progress_wait(uint32_t seen, uint32_t timeout_ms);
+
 #endif /* NV2A_BACKEND_H */

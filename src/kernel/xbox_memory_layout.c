@@ -1394,6 +1394,74 @@ static void framebuffer_probe_tick(void)
 #define NV2A_ACK_PCRTC_INTR_0       0x600100u
 #define NV2A_ACK_PCRTC_INTR_VBLANK  (1u << 0)
 
+/* GPU progress, for guest wait loops that would otherwise spin a host core.
+ *
+ * XDK D3D waits on the GPU by polling: KickOff spins on the PFB flush bit,
+ * fence and ring-space waits spin on the semaphore or DMA_GET. On the console
+ * that costs nothing but the title's own time slice; here it is a host core at
+ * 100% for as long as the executor holds a flip for its vblank. A hand-written
+ * replacement for such a loop reads nv2a_gpu_progress() BEFORE testing its
+ * condition and, when it has to keep waiting, sleeps in nv2a_gpu_progress_wait
+ * until something here moves. Reading first is what makes a lost wake
+ * impossible: a bump between the read and the wait makes the wait return at
+ * once.
+ *
+ * The bump costs one interlocked increment while nobody waits, so the walker
+ * can call it every few hundred commands. */
+static volatile LONG       s_gpu_progress;
+static volatile LONG       s_gpu_waiters;
+static CRITICAL_SECTION    s_gpu_wait_cs;
+static CONDITION_VARIABLE  s_gpu_wait_cv;
+static INIT_ONCE           s_gpu_wait_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK gpu_wait_init(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&s_gpu_wait_cs);
+    InitializeConditionVariable(&s_gpu_wait_cv);
+    return TRUE;
+}
+
+uint32_t nv2a_gpu_progress(void)
+{
+    return (uint32_t)InterlockedCompareExchange(&s_gpu_progress, 0, 0);
+}
+
+void nv2a_gpu_progress_bump(void)
+{
+    InterlockedIncrement(&s_gpu_progress);
+    if (InterlockedCompareExchange(&s_gpu_waiters, 0, 0)) {
+        InitOnceExecuteOnce(&s_gpu_wait_once, gpu_wait_init, NULL, NULL);
+        EnterCriticalSection(&s_gpu_wait_cs);
+        LeaveCriticalSection(&s_gpu_wait_cs);
+        WakeAllConditionVariable(&s_gpu_wait_cv);
+    }
+}
+
+/* RECOMP_GPU_WAIT=spin turns the wait into a plain yield, for A/B timing. */
+void nv2a_gpu_progress_wait(uint32_t seen, uint32_t timeout_ms)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("RECOMP_GPU_WAIT");
+        mode = (e && strcmp(e, "spin") == 0) ? 0 : 1;
+    }
+    if (!mode) {
+        SwitchToThread();
+        return;
+    }
+    InitOnceExecuteOnce(&s_gpu_wait_once, gpu_wait_init, NULL, NULL);
+    EnterCriticalSection(&s_gpu_wait_cs);
+    InterlockedIncrement(&s_gpu_waiters);
+    /* The bump increments before it looks at the waiter count, and takes the
+     * lock before it wakes: re-checked under the lock, a bump either shows
+     * here or wakes the sleep below. */
+    if (nv2a_gpu_progress() == seen)
+        SleepConditionVariableCS(&s_gpu_wait_cv, &s_gpu_wait_cs, timeout_ms);
+    InterlockedDecrement(&s_gpu_waiters);
+    LeaveCriticalSection(&s_gpu_wait_cs);
+}
+
 /* Clear the request bits "hardware" would clear on its own.
  *
  * Also called by the pushbuffer walker between commands. This thread executes
@@ -1447,8 +1515,11 @@ static void nv2a_ack_busy_bits(int flip_held)
         }
         /* Interlocked: the vblank-ack thread and the guest change other
          * bits of the same word meanwhile. */
-        if (v & mask)
+        if (v & mask) {
             InterlockedAnd((volatile LONG *)r, (LONG)~mask);
+            if (NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
+                nv2a_gpu_progress_bump();  /* a KickOff may be waiting */
+        }
     }
 }
 
@@ -1620,6 +1691,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                                               + NV2A_USER_DMA_GET);
                     *get = put;
                     get_written = put;
+                    nv2a_gpu_progress_bump();
                 }
                 last_put = put; last_put_ms = now_ms;
                 /* GET as well as PUT. A title that stops submitting has either
