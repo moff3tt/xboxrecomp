@@ -32,10 +32,24 @@ uint32_t *tex_pack_find(uint64_t key, uint32_t *w, uint32_t *h);
  * is queued or decoding, 0 if the pack has no such image or it failed. */
 int tex_pack_request(uint64_t key);
 
-/* One finished request, if any: its key and image (malloc'd B8G8R8A8 rows,
- * free() it; NULL if the file could not be read). Returns 0 when none. A
- * key is decoded again only if requested again after it was collected. */
-int tex_pack_poll(uint64_t *key, uint32_t **pix, uint32_t *w, uint32_t *h);
+/* One finished request, if any: its key, size and image: malloc'd B8G8R8A8
+ * rows (free() it), or what the prepare function made of them; NULL if the
+ * file could not be read or prepared. Returns 0 when none. A key is decoded
+ * again only if requested again after it was collected. */
+int tex_pack_poll(uint64_t *key, void **img, uint32_t *w, uint32_t *h);
+
+/* Optional: runs on the decoding thread for each decoded image (B8G8R8A8
+ * rows, freed after), so slow work on it, such as making the GPU texture,
+ * stays off the thread that polls. What it returns is tex_pack_poll's
+ * image; NULL counts as a failure. Set it before the first request. */
+typedef void *(*TexPackPrepareFn)(const uint32_t *pix, uint32_t w, uint32_t h);
+void tex_pack_set_prepare(TexPackPrepareFn fn);
+
+/* The mip chain below a w x h image: levels 1 to tex_pack_mip_levels()-1,
+ * each right after the one before, each texel the rounded average of its
+ * 2x2 block (malloc'd; free() it). NULL for a 1x1 image or no memory. */
+uint32_t  tex_pack_mip_levels(uint32_t w, uint32_t h);
+uint32_t *tex_pack_mips(const uint32_t *pix, uint32_t w, uint32_t h);
 
 /* Writes the image to the dump folder unless this key was written already. */
 void tex_pack_dump(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h);

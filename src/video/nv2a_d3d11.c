@@ -1183,51 +1183,102 @@ static void hd_evict(uint64_t need)
     }
 }
 
-/* A finished pack image onto the GPU, with a mip chain (an upscaled image is
- * minified on screen, and without mips it would shimmer). */
-static void hd_add(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h)
+/* A pack image as a GPU texture with its mip chain (an upscaled image is
+ * minified on screen, and without mips it would shimmer). Runs on a
+ * decoding thread (tex_pack_set_prepare): making and filling the texture
+ * and its mips on the render thread cost 18-27 ms a frame for the first
+ * frames of a level, about four 2048x2048 images each. The mips are made on
+ * the CPU, so the texture is complete when created and the immediate
+ * context is never touched. */
+typedef struct {
+    ID3D11Texture2D          *tex;
+    ID3D11ShaderResourceView *srv;
+} HdImage;
+
+static void *hd_prepare(const uint32_t *pix, uint32_t w, uint32_t h)
 {
+    D3D11_SUBRESOURCE_DATA init[16];
     D3D11_TEXTURE2D_DESC td;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+    uint32_t levels = tex_pack_mip_levels(w, h), l, lw = w, lh = h;
+    uint32_t *mips = NULL;
+    const uint32_t *p;
+    HdImage *img;
+
+    if (levels > 16)
+        return NULL;
+    if (levels > 1 && (mips = tex_pack_mips(pix, w, h)) == NULL)
+        return NULL;
+    if ((img = (HdImage *)calloc(1, sizeof *img)) == NULL) {
+        free(mips);
+        return NULL;
+    }
+    init[0].pSysMem = pix;
+    init[0].SysMemPitch = w * 4;
+    init[0].SysMemSlicePitch = 0;
+    for (l = 1, p = mips; l < levels; l++) {
+        lw = lw > 1 ? lw / 2 : 1;
+        lh = lh > 1 ? lh / 2 : 1;
+        init[l].pSysMem = p;
+        init[l].SysMemPitch = lw * 4;
+        init[l].SysMemSlicePitch = 0;
+        p += (size_t)lw * lh;
+    }
+    memset(&td, 0, sizeof td);
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = levels;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    memset(&sd, 0, sizeof sd);
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = (UINT)-1;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, init, &img->tex))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)img->tex,
+                                                        &sd, &img->srv))) {
+        if (img->tex) ID3D11Texture2D_Release(img->tex);
+        free(img);
+        img = NULL;
+        fprintf(stderr, "  [TEXPACK] no video memory for a %ux%u image\n", w, h);
+    }
+    free(mips);
+    return img;
+}
+
+static void hd_image_free(HdImage *img)
+{
+    ID3D11ShaderResourceView_Release(img->srv);
+    ID3D11Texture2D_Release(img->tex);
+    free(img);
+}
+
+/* A finished pack image into the table, which takes over `img`. */
+static void hd_add(uint64_t key, HdImage *img, uint32_t w, uint32_t h)
+{
     uint64_t bytes = (uint64_t)w * h * 4 * 4 / 3;
     Hd *d;
     int idx;
 
     if (s_hd_nfree < 0)
         hd_init();
-    if (hd_find(key))
-        return;
-    hd_evict(bytes);
-    if (!s_hd_nfree)
-        return;
-    idx = s_hd_free[--s_hd_nfree];
-    d = &s_hd[idx];
-    memset(&td, 0, sizeof td);
-    td.Width = w;
-    td.Height = h;
-    td.MipLevels = 0;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    memset(&sd, 0, sizeof sd);
-    sd.Format = td.Format;
-    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    sd.Texture2D.MipLevels = (UINT)-1;
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &d->tex))
-        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)d->tex,
-                                                        &sd, &d->srv))) {
-        if (d->tex) ID3D11Texture2D_Release(d->tex);
-        memset(d, 0, sizeof *d);
-        s_hd_free[s_hd_nfree++] = idx;
-        fprintf(stderr, "  [TEXPACK] no video memory for a %ux%u image\n", w, h);
+    if (hd_find(key)) {
+        hd_image_free(img);
         return;
     }
-    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)d->tex, 0, NULL, pix,
-                                          w * 4, 0);
-    ID3D11DeviceContext_GenerateMips(s_ctx, d->srv);
+    hd_evict(bytes);
+    if (!s_hd_nfree) {
+        hd_image_free(img);
+        return;
+    }
+    idx = s_hd_free[--s_hd_nfree];
+    d = &s_hd[idx];
+    d->tex = img->tex;
+    d->srv = img->srv;
+    free(img);
     d->key = key;
     d->w = w;
     d->h = h;
@@ -1238,20 +1289,15 @@ static void hd_add(uint64_t key, const uint32_t *pix, uint32_t w, uint32_t h)
     s_hd_bytes += bytes;
 }
 
-/* Once a frame: the images the decoders finished, onto the GPU. At most
- * about 64 MB of pixels a frame (one 4096x4096), so a burst of new images
- * spreads over frames instead of becoming a stall of its own. */
+/* Once a frame: the images the decoders finished, already on the GPU. */
 static void hd_pump(void)
 {
-    uint64_t key, moved = 0;
-    uint32_t *pix, w, h;
-    while (moved < (64u << 20) && tex_pack_poll(&key, &pix, &w, &h)) {
-        if (pix) {
-            hd_add(key, pix, w, h);
-            moved += (uint64_t)w * h * 4;
-            free(pix);
-        }
-    }
+    uint64_t key;
+    uint32_t w, h;
+    void *img;
+    while (tex_pack_poll(&key, &img, &w, &h))
+        if (img)
+            hd_add(key, (HdImage *)img, w, h);
 }
 
 /* Makes `e` draw the pack image `d` (a reference, not a copy). */
@@ -4529,6 +4575,7 @@ int nv2a_d3d11_install(void)
                   : (strstr(e, "post") || strstr(e, "POST")) ? POST_EDGE : 0;
     }
     s_texpack = tex_pack_init();
+    tex_pack_set_prepare(hd_prepare);
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');
     s_poly_offset = !((e = getenv("RECOMP_GPU_POLY_OFFSET")) != NULL && e[0] == '0');
     s_blend_zbias = (e = getenv("RECOMP_GPU_BLEND_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;

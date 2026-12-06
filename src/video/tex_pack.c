@@ -330,7 +330,8 @@ int tex_pack_save_png(const char *path, const uint32_t *pix, uint32_t w, uint32_
 typedef struct Job {
     uint64_t    key;
     const char *path;           /* the slot's: never freed or moved */
-    uint32_t   *pix, w, h;
+    void       *img;            /* the image, or what s_prepare made of it */
+    uint32_t    w, h;
     struct Job *next;
 } Job;
 
@@ -338,6 +339,69 @@ static SRWLOCK            s_q_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_q_cv = CONDITION_VARIABLE_INIT;
 static Job               *s_todo, *s_todo_tail, *s_done, *s_done_tail;
 static int                s_workers;
+static TexPackPrepareFn   s_prepare;
+
+void tex_pack_set_prepare(TexPackPrepareFn fn)
+{
+    s_prepare = fn;
+}
+
+uint32_t tex_pack_mip_levels(uint32_t w, uint32_t h)
+{
+    uint32_t n = 1;
+    while (w > 1 || h > 1) {
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+        n++;
+    }
+    return n;
+}
+
+/* Each level from the one before: the average of each 2x2 block, rounded
+ * (as GenerateMips filters a power-of-two image). Of an odd size the last
+ * row or column is left out; a side already 1 wide averages 2 texels. */
+uint32_t *tex_pack_mips(const uint32_t *pix, uint32_t w, uint32_t h)
+{
+    uint32_t levels = tex_pack_mip_levels(w, h), l;
+    size_t total = 0;
+    uint32_t lw = w, lh = h, *out, *dst;
+    const uint32_t *src = pix;
+
+    for (l = 1; l < levels; l++) {
+        lw = lw > 1 ? lw / 2 : 1;
+        lh = lh > 1 ? lh / 2 : 1;
+        total += (size_t)lw * lh;
+    }
+    if (!total || (out = (uint32_t *)malloc(total * 4)) == NULL)
+        return NULL;
+    lw = w;
+    lh = h;
+    dst = out;
+    for (l = 1; l < levels; l++) {
+        uint32_t sw = lw, nw = lw > 1 ? lw / 2 : 1, nh = lh > 1 ? lh / 2 : 1, x, y;
+        uint32_t dx = lw > 1 ? 1 : 0, dy = lh > 1 ? sw : 0;   /* 0: the 2 count twice */
+        for (y = 0; y < nh; y++)
+            for (x = 0; x < nw; x++) {
+                const uint32_t *a = src + (size_t)(lh > 1 ? y * 2 : y) * sw + (lw > 1 ? x * 2 : x);
+                uint32_t px[4], c, r = 0;
+                px[0] = a[0];
+                px[1] = a[dx];
+                px[2] = a[dy];
+                px[3] = a[dx + dy];
+                for (c = 0; c < 32; c += 8) {
+                    uint32_t sum = ((px[0] >> c) & 0xFF) + ((px[1] >> c) & 0xFF)
+                                 + ((px[2] >> c) & 0xFF) + ((px[3] >> c) & 0xFF);
+                    r |= ((sum + 2) / 4) << c;
+                }
+                dst[(size_t)y * nw + x] = r;
+            }
+        src = dst;
+        dst += (size_t)nw * nh;
+        lw = nw;
+        lh = nh;
+    }
+    return out;
+}
 
 static DWORD WINAPI decode_worker(LPVOID unused)
 {
@@ -358,7 +422,12 @@ static DWORD WINAPI decode_worker(LPVOID unused)
             s_todo_tail = NULL;
         ReleaseSRWLockExclusive(&s_q_lock);
 
-        j->pix = f ? png_load_with(f, j->path, &j->w, &j->h) : NULL;
+        j->img = f ? png_load_with(f, j->path, &j->w, &j->h) : NULL;
+        if (j->img && s_prepare) {
+            void *made = s_prepare((const uint32_t *)j->img, j->w, j->h);
+            free(j->img);
+            j->img = made;
+        }
         j->next = NULL;
         AcquireSRWLockExclusive(&s_q_lock);
         if (s_done_tail)
@@ -410,7 +479,7 @@ int tex_pack_request(uint64_t key)
     return queued;
 }
 
-int tex_pack_poll(uint64_t *key, uint32_t **pix, uint32_t *w, uint32_t *h)
+int tex_pack_poll(uint64_t *key, void **img, uint32_t *w, uint32_t *h)
 {
     Job *j;
     Slot *s;
@@ -421,14 +490,14 @@ int tex_pack_poll(uint64_t *key, uint32_t **pix, uint32_t *w, uint32_t *h)
         if (!s_done)
             s_done_tail = NULL;
         if ((s = table_find(&s_pack, j->key)) != NULL)
-            s->state = j->pix ? SLOT_IDLE : SLOT_FAILED;
+            s->state = j->img ? SLOT_IDLE : SLOT_FAILED;
     }
     ReleaseSRWLockExclusive(&s_q_lock);
     if (!j)
         return 0;
     s = table_find(&s_pack, j->key);
     if (s && !s->logged) {
-        if (j->pix)
+        if (j->img)
             fprintf(stderr, "  [TEXPACK] %016llX -> %s (%ux%u)\n",
                     (unsigned long long)j->key, s->path, j->w, j->h);
         else
@@ -436,7 +505,7 @@ int tex_pack_poll(uint64_t *key, uint32_t **pix, uint32_t *w, uint32_t *h)
         s->logged = 1;
     }
     *key = j->key;
-    *pix = j->pix;
+    *img = j->img;
     *w = j->w;
     *h = j->h;
     free(j);
