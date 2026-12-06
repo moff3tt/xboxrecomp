@@ -634,6 +634,28 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         break;
 
     case WM_CLOSE:
+        /* RECOMP_CLOSE_CONFIRM=1: ask first. The guest has no quit of its
+         * own, so a slip of Alt+F4 or the close box would lose play since
+         * the last save. Keyboard-answerable (Y/N, Enter/Esc), so it works
+         * with the cursor captured. Exclusive mode hands the desktop its
+         * mode back while the box is up. */
+        if (getenv("RECOMP_CLOSE_CONFIRM") && *getenv("RECOMP_CLOSE_CONFIRM") != '0') {
+            int ans;
+            int was_set = s_exclusive && s_full && s_mode_set;
+            if (was_set)
+                fb_mode_restore();
+            ClipCursor(NULL);
+            while (ShowCursor(TRUE) < 0) {}
+            ans = MessageBoxA(h, "Quit the game?\n\nAnything since your last save will be lost.",
+                              "Quit", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST);
+            if (ans != IDYES) {
+                if (was_set && fb_mode_apply(h))
+                    fb_cover_monitor(h);
+                SetForegroundWindow(h);
+                return 0;
+            }
+        }
+        /* fall through */
     case WM_DESTROY:
         /* Closing the window ends the run. Only stopping this thread left
          * every other one running -- audio played on, and the process had
@@ -656,6 +678,23 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        /* With RECOMP_CLOSE_CONFIRM, holding Esc for a second asks to
+         * quit: a tap stays the game's key (JSRF: Start). Timed off the
+         * first press; autorepeat keeps WM_KEYDOWN coming while held. */
+        if (w == VK_ESCAPE && getenv("RECOMP_CLOSE_CONFIRM")
+            && *getenv("RECOMP_CLOSE_CONFIRM") != '0') {
+            static DWORD esc_t0;
+            static int   esc_fired;
+            if (!(l & (1 << 30))) {
+                esc_t0 = GetTickCount();
+                esc_fired = 0;
+            } else if (!esc_fired && GetTickCount() - esc_t0 >= 1000) {
+                esc_fired = 1;
+                xbox_InputKeySet(VK_ESCAPE, 0);
+                PostMessageA(h, WM_CLOSE, 0, 0);
+                return 0;
+            }
+        }
         xbox_InputKeySet((int)w, 1);
         /* A Shift, Ctrl or Alt is also its side's key, for bindings to
          * "lshift" and the like; wParam stays the either-side one. */
