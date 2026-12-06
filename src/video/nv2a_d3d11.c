@@ -66,7 +66,7 @@ int nv2a_d3d11_install(void) { return 0; }
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -433,6 +433,98 @@ static const char s_hlsl_post[] =
 "  return float4(s / (float)(n.x * n.y), 1);\n"
 "}\n";
 
+/* The output pass (RECOMP_GPU_SHARPEN, RECOMP_GPU_CRT, RECOMP_GPU_HDR):
+ * from the image already scaled to the window (Src, the size of the
+ * picture's rectangle) onto the back buffer. Runs only when one of the
+ * three is on; otherwise ps_down draws straight to the back buffer.
+ *   f_src: 1/size, size of Src
+ *   f_fx:  sharpening 0-1, CRT (0 off, 1 flat, 2 curved), the title's
+ *          lines and columns (480 and 640, or 853 with Hor+)
+ *   f_crt: mask strength, scanline strength, glow, curvature
+ *   f_hdr: on, paper white / 80 nits, peak / 80 nits, mask compensation
+ * Light is worked in linear (gamma 2.2: what the art was made for). */
+static const char s_hlsl_final[] =
+"cbuffer Final : register(b2) { float4 f_src; float4 f_fx; float4 f_crt; float4 f_hdr; };\n"
+"Texture2D Src : register(t0);\n"
+"SamplerState Lin : register(s0);\n"
+"struct FI { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
+"float3 tolin(float3 c) { return pow(max(c, 0.0), 2.2); }\n"
+"float3 at(float2 uv) { return Src.SampleLevel(Lin, uv, 0).rgb; }\n"
+/* Contrast-adaptive sharpening, after AMD FidelityFX CAS (MIT; written
+ * from its published description, not its code): the cross of neighbours
+ * is subtracted with a weight that falls where the local range already
+ * nears black or white, so edges sharpen without ringing or clipping. */
+"float3 sharpen(float2 uv) {\n"
+"  float3 c = at(uv);\n"
+"  if (f_fx.x <= 0.0) return c;\n"
+"  float3 n = at(uv - float2(0, f_src.y)), s = at(uv + float2(0, f_src.y));\n"
+"  float3 w = at(uv - float2(f_src.x, 0)), e = at(uv + float2(f_src.x, 0));\n"
+"  float3 mn = min(c, min(min(n, s), min(w, e)));\n"
+"  float3 mx = max(c, max(max(n, s), max(w, e)));\n"
+"  float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));\n"
+"  float3 k = amp * (-1.0 / lerp(8.0, 5.0, f_fx.x));\n"
+"  return saturate((c + (n + s + w + e) * k) / (1.0 + 4.0 * k));\n"
+"}\n"
+/* One scanline's colour at x: a little of the neighbouring columns, as a
+ * TV's limited bandwidth softened them. */
+"float3 line_at(float x, float l) {\n"
+"  float2 uv = float2(x, (l + 0.5) / f_fx.z);\n"
+"  float dx = 0.5 / f_fx.w;\n"
+"  return tolin(0.5 * at(uv) + 0.25 * (at(uv - float2(dx, 0)) + at(uv + float2(dx, 0))));\n"
+"}\n"
+/* A CRT: each of the title's lines is a beam whose height grows with its
+ * brightness (bright lines bloom into the gap, dark ones stay thin), seen
+ * through an aperture grille (RGB stripes, one output pixel each), with
+ * some glow. The beams are moved half an output pixel so a pixel row sits
+ * on each beam's centre: at 2 rows a line, rows a quarter line off centre
+ * would all come out alike and show no lines at all. */
+"float3 crt(float2 uv, float2 px) {\n"
+"  float y = uv.y * f_fx.z - 0.5 - 0.5 * f_fx.z * f_src.y;\n"
+"  float l = floor(y), f = y - l;\n"
+"  float3 a = line_at(uv.x, l), b = line_at(uv.x, l + 1.0);\n"
+"  float3 sa = lerp(0.26, 0.42, sqrt(saturate(a)));\n"
+"  float3 sb = lerp(0.26, 0.42, sqrt(saturate(b)));\n"
+"  float3 beam = 1.3 * (a * exp(-0.5 * f * f / (sa * sa))\n"
+"                     + b * exp(-0.5 * (1.0 - f) * (1.0 - f) / (sb * sb)));\n"
+"  float3 c = lerp(lerp(a, b, f), beam, f_crt.y);\n"
+"  int ph = (int)fmod(px.x, 3.0);\n"
+"  float d = 1.0 - f_crt.x;\n"
+"  float3 m = ph == 0 ? float3(1, d, d) : ph == 1 ? float3(d, 1, d) : float3(d, d, 1);\n"
+"  c *= m * f_hdr.w;\n"
+"  float2 g = float2(1.5 / f_fx.w, 1.5 / f_fx.z);\n"
+"  float3 glow = tolin(0.25 * (at(uv + g) + at(uv - g) + at(uv + float2(g.x, -g.y))\n"
+"                              + at(uv + float2(-g.x, g.y))));\n"
+"  return c + f_crt.z * glow;\n"
+"}\n"
+"float4 ps_final(FI i) : SV_Target {\n"
+"  float2 uv = i.uv;\n"
+"  float3 o;\n"
+"  if (f_fx.y > 0.0) {\n"
+"    float v = 1.0;\n"
+"    if (f_fx.y > 1.5) {\n"
+"      float2 c = uv * 2.0 - 1.0;\n"
+"      c *= 1.0 + f_crt.w * float2(c.y * c.y, c.x * c.x);\n"
+"      uv = c * 0.5 + 0.5;\n"
+"      if (any(uv < 0.0) || any(uv > 1.0)) return float4(0, 0, 0, 1);\n"
+"      float2 e = smoothstep(0.0, 0.006, uv) * smoothstep(0.0, 0.006, 1.0 - uv);\n"
+"      v = e.x * e.y * (1.0 - 0.12 * dot(c, c));\n"
+"    }\n"
+"    o = crt(uv, i.p.xy) * v;\n"
+"  } else {\n"
+"    o = tolin(sharpen(uv));\n"
+"  }\n"
+/* HDR: scRGB (linear, 1.0 = 80 nits). Most of the range keeps the SDR
+ * picture at paper white; above a knee, brightness rises smoothly to the
+ * peak (with matching slope at the knee), the hue kept. */
+"  if (f_hdr.x > 0.0) {\n"
+"    float Y = dot(o, float3(0.2126, 0.7152, 0.0722));\n"
+"    float t = saturate((Y - 0.55) / 0.45);\n"
+"    float n = Y * f_hdr.y + max(f_hdr.z - f_hdr.y, 0.0) * t * t;\n"
+"    return float4(Y > 1e-5 ? o * (n / Y) : o * f_hdr.y, 1);\n"
+"  }\n"
+"  return float4(pow(saturate(o), 1.0 / 2.2), 1);\n"
+"}\n";
+
 /* Mirrors cbuffer Draw. */
 typedef struct {
     float    vp[4];
@@ -484,6 +576,19 @@ static int                       s_post_aa;         /* RECOMP_GPU_AA: 0, POST_ED
 #define POST_EDGE 1                                 /* ps_edge, s_hlsl_post */
 #define POST_SMAA 2                                 /* SMAA 1x, smaa/ */
 static ID3D11PixelShader        *s_ps_edge, *s_ps_down, *s_ps_blit;
+/* The output pass (s_hlsl_final): its settings, and the scaled image it
+ * reads, the size of the picture on the window. */
+static float                     s_sharpen;         /* RECOMP_GPU_SHARPEN, 0-1 */
+static int                       s_crt;             /* RECOMP_GPU_CRT: 0, 1 flat, 2 curved */
+static int                       s_hdr_want;        /* RECOMP_GPU_HDR */
+static int                       s_hdr;             /* ... and the display is in HDR */
+static float                     s_hdr_white = 200.0f, s_hdr_peak;   /* nits */
+static ID3D11PixelShader        *s_ps_final;
+static ID3D11Buffer             *s_cb_final;
+static ID3D11Texture2D          *s_out_tex;
+static ID3D11RenderTargetView   *s_out_rtv;
+static ID3D11ShaderResourceView *s_out_srv;
+static uint32_t                  s_out_w, s_out_h;
 static ID3D11Texture2D          *s_post_tex;       /* the edge pass's output */
 static ID3D11RenderTargetView   *s_post_rtv;
 static ID3D11ShaderResourceView *s_post_srv;
@@ -667,9 +772,41 @@ static int make_buffer(UINT bytes, UINT bind, ID3D11Buffer **out)
 
 static void ps_variants_init(void);
 
+/* RECOMP_GPU_ADAPTER: which graphics card draws. `high` (a gaming laptop's
+ * own card) or `low` (its integrated one), as Windows ranks them; unset or
+ * `default`: the card driving the main display -- on a laptop whose main
+ * display hangs off the integrated GPU, that one, however slow. NULL means
+ * the default. */
+static IDXGIAdapter1 *pick_adapter(void)
+{
+    const char *e = getenv("RECOMP_GPU_ADAPTER");
+    DXGI_GPU_PREFERENCE pref;
+    IDXGIFactory1 *f1 = NULL;
+    IDXGIFactory6 *f6 = NULL;
+    IDXGIAdapter1 *ad = NULL;
+
+    if (!e || !*e || !_stricmp(e, "default"))
+        return NULL;
+    if (!_stricmp(e, "high") || !_stricmp(e, "high_performance"))
+        pref = DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+    else if (!_stricmp(e, "low") || !_stricmp(e, "power_saving"))
+        pref = DXGI_GPU_PREFERENCE_MINIMUM_POWER;
+    else
+        return NULL;
+    if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f1))
+        && SUCCEEDED(IDXGIFactory1_QueryInterface(f1, &IID_IDXGIFactory6, (void **)&f6))
+        && FAILED(IDXGIFactory6_EnumAdapterByGpuPreference(f6, 0, pref, &IID_IDXGIAdapter1,
+                                                           (void **)&ad)))
+        ad = NULL;
+    if (f6) IDXGIFactory6_Release(f6);
+    if (f1) IDXGIFactory1_Release(f1);
+    return ad;
+}
+
 static int ensure_device(void)
 {
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    IDXGIAdapter1 *ad;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
     ID3DBlob *vsb = NULL;
     HRESULT hr;
@@ -682,17 +819,34 @@ static int ensure_device(void)
     s_failed = 1;                       /* until everything below succeeds */
     if (getenv("RECOMP_GPU_DEBUG"))
         flags |= D3D11_CREATE_DEVICE_DEBUG;
-    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, &fl, 1,
-                           D3D11_SDK_VERSION, &s_dev, NULL, &s_ctx);
+    ad = pick_adapter();
+    hr = D3D11CreateDevice((IDXGIAdapter *)ad, ad ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL,
+                           flags, &fl, 1, D3D11_SDK_VERSION, &s_dev, NULL, &s_ctx);
     if (FAILED(hr) && (flags & D3D11_CREATE_DEVICE_DEBUG)) {
         fprintf(stderr, "  [GPU-D3D11] no debug layer; continuing without\n");
-        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
-                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1,
+        hr = D3D11CreateDevice((IDXGIAdapter *)ad, ad ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+                               NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1,
                                D3D11_SDK_VERSION, &s_dev, NULL, &s_ctx);
     }
+    if (ad)
+        IDXGIAdapter1_Release(ad);
     if (FAILED(hr)) {
         d3d_log("D3D11CreateDevice", hr);
         return 0;
+    }
+    {
+        /* Which card, for the log: on a laptop it is not always the one
+         * expected. */
+        IDXGIDevice *dd = NULL;
+        IDXGIAdapter *a = NULL;
+        DXGI_ADAPTER_DESC d;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&dd))
+            && SUCCEEDED(IDXGIDevice_GetAdapter(dd, &a))
+            && SUCCEEDED(IDXGIAdapter_GetDesc(a, &d)))
+            fprintf(stderr, "  [GPU-D3D11] adapter: %ls (%u MB video memory)\n", d.Description,
+                    (unsigned)(d.DedicatedVideoMemory >> 20));
+        if (a) IDXGIAdapter_Release(a);
+        if (dd) IDXGIDevice_Release(dd);
     }
     while (s_msaa > 1) {
         UINT qc = 0, qd = 0;
@@ -3594,6 +3748,71 @@ static void blit_into(Rt *rt, uint32_t w, uint32_t h)
     rt->dirty = 1;
 }
 
+/* The output pass's shader and constant buffer, made the first time it
+ * runs; 0 (and the pass stays off) if that fails. */
+static int final_init(void)
+{
+    static int state;           /* 0 not tried, 1 ready, -1 failed */
+    if (!state) {
+        ID3DBlob *b = compile_src(s_hlsl_final, sizeof s_hlsl_final - 1, "ps_final", "ps_5_0");
+        state = b && SUCCEEDED(ID3D11Device_CreatePixelShader(s_dev,
+                                   ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b),
+                                   NULL, &s_ps_final))
+             && make_buffer(64, D3D11_BIND_CONSTANT_BUFFER, &s_cb_final) ? 1 : -1;
+        if (b)
+            ID3D10Blob_Release(b);
+        if (state < 0)
+            d3d_log("output pass", E_FAIL);
+    }
+    return state > 0;
+}
+
+/* The scaled image the output pass reads: the picture's size on the window. */
+static int out_target(uint32_t w, uint32_t h)
+{
+    if (s_out_tex && s_out_w == w && s_out_h == h)
+        return 1;
+    if (s_out_srv) ID3D11ShaderResourceView_Release(s_out_srv);
+    if (s_out_rtv) ID3D11RenderTargetView_Release(s_out_rtv);
+    if (s_out_tex) ID3D11Texture2D_Release(s_out_tex);
+    s_out_srv = NULL; s_out_rtv = NULL; s_out_tex = NULL; s_out_w = s_out_h = 0;
+    if (!make_color_tex(w, h, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                        &s_out_tex)
+        || FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)s_out_tex,
+                                                      NULL, &s_out_rtv))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_out_tex,
+                                                        NULL, &s_out_srv)))
+        return 0;
+    s_out_w = w; s_out_h = h;
+    return 1;
+}
+
+/* The output pass's constants for a picture of the title's `lines` x
+ * `cols`, shown `w` x `h` on the window. */
+static void final_cb(uint32_t w, uint32_t h, float lines, float cols)
+{
+    D3D11_MAPPED_SUBRESOURCE ms;
+    float c[16], mask = 0.35f, d = 1.0f - mask, full = 3.0f / (1.0f + 2.0f * d);
+    memset(c, 0, sizeof c);
+    c[0] = 1.0f / (float)w; c[1] = 1.0f / (float)h; c[2] = (float)w; c[3] = (float)h;
+    c[4] = s_sharpen; c[5] = (float)s_crt; c[6] = lines; c[7] = cols;
+    c[8] = mask;                /* aperture grille */
+    c[9] = 0.85f;               /* scanlines: 0 none, 1 full beam shape */
+    c[10] = 0.06f;              /* glow */
+    c[11] = 0.06f;              /* curvature (curved only) */
+    c[12] = s_hdr ? 1.0f : 0.0f;
+    c[13] = s_hdr_white / 80.0f;
+    c[14] = s_hdr_peak / 80.0f;
+    /* The grille darkens by (1 + 2d) / 3. HDR has the headroom to give it
+     * back; SDR gets back part, as more only clips the bright colours. */
+    c[15] = s_hdr ? full : 1.0f + (full - 1.0f) * 0.6f;
+    if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_cb_final, 0,
+                                          D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        memcpy(ms.pData, c, sizeof c);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_cb_final, 0);
+    }
+}
+
 /* The edge pass's target: the size of the presented texture. */
 static int post_target(uint32_t w, uint32_t h)
 {
@@ -3689,6 +3908,40 @@ static void client_size(uint32_t *w, uint32_t *h)
     *h = r.bottom > r.top ? (uint32_t)(r.bottom - r.top) : 1;
 }
 
+/* The peak brightness (nits) of the display showing the window, if Windows
+ * has it in HDR mode; 0 if not, or if that can't be told. Every adapter's
+ * outputs are searched: on a hybrid laptop the built-in display hangs off
+ * the integrated GPU while the game draws on the other. */
+static float hdr_display_peak(void)
+{
+    HMONITOR mon = MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST);
+    IDXGIFactory1 *f = NULL;
+    IDXGIAdapter1 *ad = NULL;
+    float peak = 0.0f;
+    UINT a, i;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f)))
+        return 0.0f;
+    for (a = 0; SUCCEEDED(IDXGIFactory1_EnumAdapters1(f, a, &ad)); a++) {
+        IDXGIOutput *o = NULL;
+        for (i = 0; SUCCEEDED(IDXGIAdapter1_EnumOutputs(ad, i, &o)); i++) {
+            DXGI_OUTPUT_DESC od;
+            IDXGIOutput6 *o6 = NULL;
+            DXGI_OUTPUT_DESC1 d1;
+            if (SUCCEEDED(IDXGIOutput_GetDesc(o, &od)) && od.Monitor == mon
+                && SUCCEEDED(IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput6, (void **)&o6))) {
+                if (SUCCEEDED(IDXGIOutput6_GetDesc1(o6, &d1))
+                    && d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                    peak = d1.MaxLuminance > 80.0f ? d1.MaxLuminance : 1000.0f;
+                IDXGIOutput6_Release(o6);
+            }
+            IDXGIOutput_Release(o);
+        }
+        IDXGIAdapter1_Release(ad);
+    }
+    IDXGIFactory1_Release(f);
+    return peak;
+}
+
 static int ensure_chain(void)
 {
     IDXGIDevice *dd = NULL;
@@ -3722,11 +3975,40 @@ static int ensure_chain(void)
         }
         s_tear_flags = tear ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     }
+    /* HDR (RECOMP_GPU_HDR): a half-float chain in scRGB, only when the
+     * window's display is in HDR mode -- otherwise Windows would map it back
+     * to SDR, clipping what the output pass brightened. The peak is the
+     * display's unless RECOMP_GPU_HDR_PEAK says; left to the display, it
+     * stops at three times paper white, so white text doesn't glare. */
+    if (s_hdr_want) {
+        float peak = hdr_display_peak();
+        if (peak > 0.0f && final_init()) {
+            if (s_hdr_peak <= 0.0f) {
+                /* Left to the display: never ask more than it says it
+                 * can show (an uncalibrated panel can say very little;
+                 * Windows' HDR Calibration app fixes that). */
+                if (peak < s_hdr_white) {
+                    fprintf(stderr, "  [GPU-D3D11] HDR: paper white %.0f is above the display's "
+                            "peak; lowered to %.0f\n", s_hdr_white, peak);
+                    s_hdr_white = peak;
+                }
+                s_hdr_peak = peak < 3.0f * s_hdr_white ? peak : 3.0f * s_hdr_white;
+            }
+            if (s_hdr_peak < s_hdr_white)
+                s_hdr_peak = s_hdr_white;
+            s_hdr = 1;
+            fprintf(stderr, "  [GPU-D3D11] HDR: display peak %.0f nits; paper white %.0f, "
+                    "highlights to %.0f\n", peak, s_hdr_white, s_hdr_peak);
+        } else {
+            fprintf(stderr, "  [GPU-D3D11] HDR: the display is not in HDR mode "
+                    "(Windows display settings); presenting SDR\n");
+        }
+    }
     client_size(&s_bw, &s_bh);
     memset(&d, 0, sizeof d);
     d.Width = s_bw;
     d.Height = s_bh;
-    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.Format = s_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     d.BufferCount = 2;
@@ -3737,6 +4019,22 @@ static int ensure_chain(void)
                                               NULL, NULL, &s_chain);
     if (SUCCEEDED(hr))
         IDXGIFactory2_MakeWindowAssociation(fac, s_hwnd, DXGI_MWA_NO_ALT_ENTER);
+    if (SUCCEEDED(hr) && s_hdr) {
+        IDXGISwapChain3 *c3 = NULL;
+        UINT sup = 0;
+        if (FAILED(IDXGISwapChain1_QueryInterface(s_chain, &IID_IDXGISwapChain3, (void **)&c3))
+            || FAILED(IDXGISwapChain3_CheckColorSpaceSupport(c3,
+                          DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &sup))
+            || !(sup & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)
+            || FAILED(IDXGISwapChain3_SetColorSpace1(c3, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) {
+            /* Keep the chain; the output pass then writes SDR values,
+             * which scRGB shows as they are. */
+            fprintf(stderr, "  [GPU-D3D11] HDR: scRGB not accepted; presenting SDR\n");
+            s_hdr = 0;
+        }
+        if (c3)
+            IDXGISwapChain3_Release(c3);
+    }
     IDXGIFactory2_Release(fac);
     IDXGIAdapter_Release(ad);
     IDXGIDevice_Release(dd);
@@ -3893,7 +4191,7 @@ static void replay_capture(void)
             fprintf(stderr, "  [REPLAY] keeping the last %d frames; F9 saves them to %s\n",
                     s_replay_n, s_replay_dir);
     }
-    if (!s_replay_n)
+    if (!s_replay_n || s_hdr)   /* its copies and PNGs are 8-bit BGRA */
         return;
     if (s_replay_w != s_bw || s_replay_h != s_bh) {
         for (i = 0; i < s_replay_n; i++)
@@ -3947,6 +4245,7 @@ static void present(void)
     D3D11_VIEWPORT vp;
     D3D11_RECT sc;
     float lw, lh, k, a[4], b[4];
+    int fx = 0;
     Rt *rt;
 
     if (!ensure_chain())
@@ -4002,6 +4301,16 @@ static void present(void)
         vp.TopLeftY = ((float)s_bh - vp.Height) * 0.5f;
         vp.MinDepth = 0.0f;
         vp.MaxDepth = 1.0f;
+        /* The output pass: whole pixels, so its image maps 1:1. */
+        if ((s_sharpen > 0.0f || s_crt || s_hdr) && final_init()) {
+            vp.Width = (float)(int)(vp.Width + 0.5f);
+            vp.Height = (float)(int)(vp.Height + 0.5f);
+            vp.TopLeftX = (float)(int)vp.TopLeftX;
+            vp.TopLeftY = (float)(int)vp.TopLeftY;
+            if (vp.Width >= 1.0f && vp.Height >= 1.0f
+                && out_target((uint32_t)vp.Width, (uint32_t)vp.Height))
+                fx = 1;
+        }
         sc.left = 0; sc.top = 0; sc.right = (LONG)s_bw; sc.bottom = (LONG)s_bh;
         a[0] = (float)rt->region_w / (float)rt->w;
         a[1] = (float)rt->region_h / (float)rt->h;
@@ -4011,8 +4320,20 @@ static void present(void)
         b[2] = 1.0f / (float)tw;
         b[3] = 1.0f / (float)th;
         misc_cb2(a, b);
-        ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
-        ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+        if (fx) {
+            /* ps_down into the picture-sized image, then the output pass
+             * from it onto the window. */
+            D3D11_VIEWPORT ov = vp;
+            D3D11_RECT os;
+            ov.TopLeftX = ov.TopLeftY = 0.0f;
+            os.left = 0; os.top = 0; os.right = (LONG)s_out_w; os.bottom = (LONG)s_out_h;
+            ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_out_rtv, NULL);
+            ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &ov);
+            ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &os);
+        } else {
+            ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+            ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+        }
         ID3D11DeviceContext_RSSetState(s_ctx, s_rs[0]);
         ID3D11DeviceContext_OMSetBlendState(s_ctx, s_bs_opaque, NULL, 0xFFFFFFFFu);
         ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, s_ds_off, 0);
@@ -4026,6 +4347,17 @@ static void present(void)
         ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp_linear);
         ID3D11DeviceContext_Draw(s_ctx, 3, 0);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, none);
+        if (fx) {
+            final_cb(s_out_w, s_out_h, lh, lw);
+            ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_back_rtv, NULL);
+            ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+            ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+            ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_final, NULL, 0);
+            ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 2, 1, &s_cb_final);
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_out_srv);
+            ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 8, none);
+        }
     }
     replay_capture();
     IDXGISwapChain1_Present(s_chain, s_vsync ? 1u : 0u,
@@ -4574,6 +4906,21 @@ int nv2a_d3d11_install(void)
         s_post_aa = (strstr(e, "smaa") || strstr(e, "SMAA")) ? POST_SMAA
                   : (strstr(e, "post") || strstr(e, "POST")) ? POST_EDGE : 0;
     }
+    /* The output pass (s_hlsl_final). */
+    if ((e = getenv("RECOMP_GPU_SHARPEN")) != NULL && atoi(e) > 0)
+        s_sharpen = (atoi(e) > 100 ? 100 : atoi(e)) / 100.0f;
+    if ((e = getenv("RECOMP_GPU_CRT")) != NULL)
+        s_crt = !_stricmp(e, "curved") ? 2 : (!_stricmp(e, "flat") || !_stricmp(e, "on")
+                                              || !strcmp(e, "1")) ? 1 : 0;
+    s_hdr_want = (e = getenv("RECOMP_GPU_HDR")) != NULL && e[0] == '1';
+    if ((e = getenv("RECOMP_GPU_HDR_PAPER_WHITE")) != NULL && atoi(e) >= 80)
+        s_hdr_white = (float)atoi(e);
+    if ((e = getenv("RECOMP_GPU_HDR_PEAK")) != NULL && atoi(e) > 0)
+        s_hdr_peak = (float)atoi(e);
+    if (s_sharpen > 0.0f || s_crt || s_hdr_want)
+        fprintf(stderr, "  [GPU-D3D11] output: sharpening %.0f%%, CRT %s, HDR %s\n",
+                s_sharpen * 100.0f, s_crt == 2 ? "curved" : s_crt ? "flat" : "off",
+                s_hdr_want ? "asked" : "off");
     s_texpack = tex_pack_init();
     tex_pack_set_prepare(hd_prepare);
     s_cull = !((e = getenv("RECOMP_GPU_CULL")) != NULL && e[0] == '0');

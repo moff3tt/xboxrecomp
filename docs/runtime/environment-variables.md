@@ -27,10 +27,13 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | Key | Values | Sets |
 |-----|--------|------|
 | `[graphics] renderer` | `gpu`, `cpu` | `RECOMP_GPU` (`d3d11`, `cpu`) |
+| `[graphics] gpu` | default, high (high_performance), low (power_saving) | `RECOMP_GPU_ADAPTER` |
 | `[graphics] resolution_scale` | 1-8, auto | `RECOMP_GPU_SCALE` |
 | `[graphics] anisotropic_filtering` | 0-16 | `RECOMP_GPU_ANISO` |
 | `[graphics] anti_aliasing` | off, smaa, post, msaa2, msaa4, msaa8, msaaN+smaa, msaaN+post | `RECOMP_GPU_AA` |
 | `[graphics] vsync` | on/off | `RECOMP_PRESENT_VSYNC` |
+| `[graphics] sharpening` | 0-100 (0 = off) | `RECOMP_GPU_SHARPEN` |
+| `[graphics] crt_filter` | off, flat (on), curved | `RECOMP_GPU_CRT` |
 | `[graphics] texture_pack` | folder (empty: none) | `RECOMP_GPU_TEX_PACK` |
 | `[graphics] texture_dump` | folder (empty: none) | `RECOMP_GPU_TEX_DUMP` |
 | `[display] mode` | windowed, borderless, exclusive | `RECOMP_DISPLAY_MODE` |
@@ -41,6 +44,9 @@ The standard keys (`recomp_config_std_keys`) are shared by every title; a game c
 | `[display] window_scale` | 1-8 | `RECOMP_WINDOW_SCALE` |
 | `[display] widescreen` | on/off | `RECOMP_VIDEO_WIDESCREEN` |
 | `[display] hor_plus` | on/off | `RECOMP_VIDEO_HOR_PLUS` |
+| `[display] hdr` | on/off | `RECOMP_GPU_HDR` |
+| `[display] hdr_paper_white` | nits, 80-1000 | `RECOMP_GPU_HDR_PAPER_WHITE` |
+| `[display] hdr_peak` | nits, 0 = from the display | `RECOMP_GPU_HDR_PEAK` |
 | `[input] keyboard` | on/off | `RECOMP_KEYBOARD` |
 | `[input] keyboard_mouse` | on/off | `RECOMP_MKB` |
 | `[mouse] look_hold` | a key or button name (`mouse3`); empty: always | `RECOMP_MKB_LOOK_HOLD` |
@@ -185,7 +191,11 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_GPU_SCALE=1..8` | 1 | Internal resolution multiplier for the D3D11 back end. `auto`: the smallest that covers the output's height (the window, or the screen or display mode when fullscreen), up to 4; chosen once at start-up. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_FILTER=point\|aniso` | the title's | Overrides texture filtering in the D3D11 back end for every texture, 2D art included. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_AA=<mode>` | off | Anti-aliasing in the D3D11 back end. `msaa2`/`msaa4`/`msaa8`: every render target and depth buffer is multisampled, and resolved when something reads it (a texture stage, the present, a readback); falls back to fewer samples where the card lacks them. `smaa`: SMAA 1x (high preset, `src/video/smaa/`, MIT) on the presented image at the internal resolution, before it is scaled to the window. `post`: a lighter edge pass of our own (Sobel direction, blends along clean edges only). `msaa4+smaa` combines MSAA with SMAA. Alpha-tested cut-outs (fences, foliage) get no MSAA; `smaa`/`post` help there. The present itself is a box-filtered downsample whatever the mode, so high `RECOMP_GPU_SCALE` supersamples. Settings file: `[graphics] anti_aliasing`. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_ADAPTER=<which>` | default | Which graphics card the D3D11 back end draws on. `high`: the one Windows ranks fastest (a gaming laptop's own GPU); `low`: the most power-saving (its integrated GPU); `default`: the card driving the main display, which on many laptops is the integrated one, so the game would draw there. The log names the card (`[GPU-D3D11] adapter:`). Settings file: `[graphics] gpu`. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_ANISO=<n>` | 16 | Anisotropic filtering (2-16; 0 off) for the textures the title mipmaps with a linear minify filter, which are 3D surfaces. 2D art has no mips and keeps the title's filter. The title's mip LOD bias (`SET_TEXTURE_FILTER`) applies either way. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_SHARPEN=<0-100>` | 0 | Contrast-adaptive sharpening (after AMD FidelityFX CAS) of the picture as shown on the window, after scaling: edges and texture detail firm up without halos. 50-70 suits resolution scale 2-4 with anti-aliasing. Not applied with `RECOMP_GPU_CRT`. Settings file: `[graphics] sharpening`. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_CRT=<mode>` | off | A CRT look, for art made on and for one. `flat` (or `on`): every one of the title's lines (480) is a scanline whose height grows with its brightness, seen through an aperture grille (RGB stripes one window pixel wide) with a little glow; `curved` adds a curved, vignetted tube. The grille's darkening is made up, fully with HDR, partly in SDR. Best at 2 or more window pixels per line (a window 960 or more pixels tall). Settings file: `[graphics] crt_filter`. | `nv2a_d3d11.c` |
+| `RECOMP_GPU_HDR=1` | off | HDR output: a half-float scRGB swap chain, when the window's display is in HDR mode in Windows (otherwise SDR, said in the log). The picture keeps its SDR look at `RECOMP_GPU_HDR_PAPER_WHITE` nits (default 200); above a knee its brightest parts rise smoothly to `RECOMP_GPU_HDR_PEAK` nits (default: the display's peak, but at most three times paper white). F9 replay frames are not kept with HDR. Settings file: `[display] hdr`, `hdr_paper_white`, `hdr_peak`. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_SPRITE_CLAMP=0` | on | Lets 2D sprites sample past their edges. By default, a triangle drawn flat to the screen with its texture axis-aligned (half of a 2D quad), from a texture without mips or a render target, keeps its samples half a texel inside its own coordinate box (a geometry shader finds the box). At a scale above 1 the pixels along a sprite's edges otherwise blend in the texel beyond it, a wrapped edge or an atlas neighbour, which showed as faint lines along JSRF's menu art and title text. | `nv2a_d3d11.c` |
 | `RECOMP_GPU_TEX_DUMP=<dir>` | off | Writes every texture the title uploads to `<dir>` (created if missing) as `<w>x<h>_<key>.png`, once per image; files already there are not rewritten, so dumps add up across runs. The key is a hash of the decoded image and its size, so the same picture gets the same name in every run whatever its address, format or palette. A texture the title rewrites often (movies, dynamic maps) stops being dumped after its first versions. Cube maps are skipped. | `tex_pack.c` |
 | `RECOMP_GPU_TEX_PACK=<dir>` | off | Texture pack: draws `<dir>`'s PNGs in place of the textures whose keys their names end with (`..._<16 hex digits>.png`, any subfolder, so a pack can be sorted and renamed by hand). A replacement can be any size, normally an upscale of the dump; it gets a mip chain, and anisotropic filtering where the title mipmaps. Images are decoded, given their mip chain and made into GPU textures on two background threads: a texture's first frames show the title's own image, and the pack's swaps in when it is ready (a few frames later), so new scenery never waits for a PNG. Decoded images stay on the GPU, shared by every texture that shows them. Settings file: `[graphics] texture_pack`. | `tex_pack.c`, `nv2a_d3d11.c` |

@@ -40,14 +40,26 @@ static const char *const k_aa[] = {
     "msaa2+post=msaa2+post", "msaa4+post=msaa4+post", "msaa8+post=msaa8+post", NULL
 };
 
+static const char *const k_gpu[] = {
+    "default=default", "high=high", "high_performance=high", "low=low",
+    "power_saving=low", NULL
+};
+
+static const char *const k_crt[] = {
+    "off=off", "none=off", "on=flat", "flat=flat", "curved=curved", NULL
+};
+
 static const char *const k_diagonal[] = { "round=round", "full=full", NULL };
 
 const RecompConfigKey recomp_config_std_keys[] = {
     { "graphics", "renderer",              "RECOMP_GPU",           RECOMP_CFG_ENUM, 0, 0,  k_renderer },
+    { "graphics", "gpu",                   "RECOMP_GPU_ADAPTER",   RECOMP_CFG_ENUM, 0, 0,  k_gpu },
     { "graphics", "resolution_scale",      "RECOMP_GPU_SCALE",     RECOMP_CFG_INT_AUTO, 1, 8, NULL },
     { "graphics", "anisotropic_filtering", "RECOMP_GPU_ANISO",     RECOMP_CFG_INT,  0, 16, NULL },
     { "graphics", "anti_aliasing",         "RECOMP_GPU_AA",        RECOMP_CFG_ENUM, 0, 0,  k_aa },
     { "graphics", "vsync",                 "RECOMP_PRESENT_VSYNC", RECOMP_CFG_BOOL, 0, 0,  NULL },
+    { "graphics", "sharpening",            "RECOMP_GPU_SHARPEN",   RECOMP_CFG_INT,  0, 100, NULL },
+    { "graphics", "crt_filter",            "RECOMP_GPU_CRT",       RECOMP_CFG_ENUM, 0, 0,  k_crt },
     { "graphics", "texture_pack",          "RECOMP_GPU_TEX_PACK",  RECOMP_CFG_STRING, 0, 0, NULL },
     { "graphics", "texture_dump",          "RECOMP_GPU_TEX_DUMP",  RECOMP_CFG_STRING, 0, 0, NULL },
     { "display",  "mode",                  "RECOMP_DISPLAY_MODE",  RECOMP_CFG_ENUM, 0, 0,  k_display_mode },
@@ -57,6 +69,9 @@ const RecompConfigKey recomp_config_std_keys[] = {
     { "display",  "fullscreen",            "RECOMP_FULLSCREEN",    RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "display",  "window_scale",          "RECOMP_WINDOW_SCALE",  RECOMP_CFG_INT,  1, 8,  NULL },
     { "display",  "widescreen",            "RECOMP_VIDEO_WIDESCREEN", RECOMP_CFG_BOOL, 0, 0, NULL },
+    { "display",  "hdr",                   "RECOMP_GPU_HDR",       RECOMP_CFG_BOOL, 0, 0,  NULL },
+    { "display",  "hdr_paper_white",       "RECOMP_GPU_HDR_PAPER_WHITE", RECOMP_CFG_INT, 80, 1000, NULL },
+    { "display",  "hdr_peak",              "RECOMP_GPU_HDR_PEAK",  RECOMP_CFG_INT,  0, 10000, NULL },
     { "display",  "hor_plus",              "RECOMP_VIDEO_HOR_PLUS", RECOMP_CFG_BOOL, 0, 0, NULL },
     { "input",    "keyboard",              "RECOMP_KEYBOARD",      RECOMP_CFG_BOOL, 0, 0,  NULL },
     { "input",    "keyboard_mouse",        "RECOMP_MKB",           RECOMP_CFG_BOOL, 0, 0,  NULL },
