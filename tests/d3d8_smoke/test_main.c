@@ -300,6 +300,33 @@ static void test_dxt_decode(void)
         CHECK("dxt1 block 0", d3d8_dxt_decode_texel(img, 0x0C, 0, 0, 8, &argb) && argb == 0xFFFF0000u);
         CHECK("dxt1 block 1", d3d8_dxt_decode_texel(img, 0x0C, 4, 0, 8, &argb) && argb == 0xFF0000FFu);
     }
+
+    /* The whole-block decoder gives every texel exactly as the texel one
+     * does: texture packs are keyed on a hash of the decoded pixels, so one
+     * bit of difference renames every image. Random blocks reach both DXT1
+     * modes and both DXT5 alpha modes. */
+    {
+        static const uint32_t fmts[3] = { 0x0C, 0x0E, 0x0F };
+        uint32_t seed = 12345u, f, n, i, out[16], bad = 0;
+        BYTE rb[16];
+        for (f = 0; f < 3; f++)
+            for (n = 0; n < 20000; n++) {
+                for (i = 0; i < 16; i++) {
+                    seed = seed * 1664525u + 1013904223u;
+                    rb[i] = (BYTE)(seed >> 24);
+                }
+                if (!d3d8_dxt_decode_block(rb, fmts[f], out)) {
+                    bad++;
+                    continue;
+                }
+                for (i = 0; i < 16; i++)
+                    if (!d3d8_dxt_decode_texel(rb, fmts[f], i & 3, i >> 2, 4, &argb)
+                        || argb != out[i])
+                        bad++;
+            }
+        CHECK_INT("dxt block decode matches texel decode", (int)bad, 0);
+        CHECK("dxt block decode refuses A8R8G8B8", !d3d8_dxt_decode_block(rb, 0x06, out));
+    }
 }
 
 /* Forward the D3D8 conversion helper through a tiny local wrapper so we
