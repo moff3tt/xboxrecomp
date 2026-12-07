@@ -18,6 +18,8 @@
  *     so one the title left listed hid every idle voice behind it.
  *   - ssl_*: a stream voice stayed on an empty segment list for good and
  *     replayed a list it had played (RECOMP_APU_SSL_ADVANCE).
+ *   - active_self_link_*: the walk ended at an active voice linked to
+ *     itself, so the voices behind it were never reached or trapped.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -413,6 +415,60 @@ static void ssl_empty_list_passes_on(void)
           "default: the voice left the empty list");
 }
 
+/* The 12-06 JSRF freeze: 3D list 7 -> 3 -> 0x21 -> 0x1B. DirectSound stops
+ * the buffer that owns voice 3 and links 3 to itself while 3 is still
+ * active, but 7 keeps pointing at it. The walk ended at an active
+ * self-linked voice, so 0x21 and 0x1B were never reached again; 0x21 is
+ * the idle voice the title waits on, and the orphan pass would not put
+ * them back while the list still looped. Voice 3 must be cut out and 0x21
+ * trapped. */
+static void active_self_link_frees_the_rest(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    static const uint16_t chain[4] = { 0x07, 0x03, 0x21, 0x1B };
+    int trapped = 0;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    vp_orphans_reset();
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_VPSGEADDR] = SGE_BASE;
+    d.regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
+    d.regs[NV_PAPU_TVL2D] = 0xFFFF;
+    d.regs[NV_PAPU_TVL3D] = chain[0];
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d.vp.idle_trap_last = 0xFFFF;
+    for (int i = 0; i < 4; i++) {
+        voice_set_mask(&d, chain[i], NV_PAVS_VOICE_TAR_PITCH_LINK,
+                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                       i < 3 ? chain[i + 1] : 0xFFFF);
+        if (chain[i] != 0x21) {     /* active, paused so they stay active */
+            voice_set_mask(&d, chain[i], NV_PAVS_VOICE_PAR_STATE,
+                           NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+            voice_set_mask(&d, chain[i], NV_PAVS_VOICE_PAR_STATE,
+                           NV_PAVS_VOICE_PAR_STATE_PAUSED, 1);
+        }
+    }
+    mcpx_apu_vp_frame(&d, mixbins);                 /* the walk sees all four */
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    d.vp.idle_trap_last = 0xFFFF;
+
+    voice_set_mask(&d, 0x03, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0x03);
+    for (int f = 0; f < 6 && !trapped; f++) {
+        mcpx_apu_vp_frame(&d, mixbins);
+        if ((d.regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
+                == NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+            trapped = d.regs[NV_PAPU_FEDECPARAM] == 0x21;
+            d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+        }
+    }
+    CHECK(trapped, "idle voice 0x21 behind active self-linked voice 3 never trapped");
+    CHECK(vp_link(&d, 0x07) != 0x03,
+          "voice 7 still links to voice 3, which DirectSound took out");
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -426,6 +482,7 @@ int main(void)
     voice_fields_survive_concurrent_writes();
     idle_traps_take_turns();
     ssl_empty_list_passes_on();
+    active_self_link_frees_the_rest();
 
     free(s_ram);
     if (s_failures) {
@@ -437,6 +494,7 @@ int main(void)
          "changes ramp across a frame; mono HRTF keeps both output channels; "
          "voice fields survive concurrent writes; "
          "idle-voice traps take turns; "
-         "a stream voice passes through an empty segment list.");
+         "a stream voice passes through an empty segment list; "
+         "an active voice DirectSound took out frees the voices behind it.");
     return 0;
 }
