@@ -3297,10 +3297,52 @@ static void draw_log(const Nv2aSurface *s, const Nv2aBatch *b, int mode, int sq)
                       t->filter, t->levels, t->rect ? " rect" : "", t->cube ? " cube" : "",
                       u0, v0, u1, v1);
     }
+    if (b->state->blend_enable && n < (int)sizeof line - 40)
+        n += snprintf(line + n, sizeof line - n, " bl=%X/%X/%X c%08X", b->state->blend_src,
+                      b->state->blend_dst, b->state->blend_eq, b->state->blend_color);
+    if (b->vertices && b->count && n < (int)sizeof line - 80) {
+        float lo[4] = {1e30f, 1e30f, 1e30f, 1e30f}, hi[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        int c;
+        for (i = 0; i < b->count; i++)
+            for (c = 0; c < 4; c++) {
+                float d = mode == 2 ? b->vertices[i].d0[c]
+                                    : (float)((b->vertices[i].diffuse >> (c == 3 ? 24 : 16 - 8 * c)) & 0xFF) / 255.0f;
+                if (d < lo[c]) lo[c] = d;
+                if (d > hi[c]) hi[c] = d;
+            }
+        n += snprintf(line + n, sizeof line - n, " d0=[%.2f,%.2f,%.2f,%.2f]-[%.2f,%.2f,%.2f,%.2f]",
+                      lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]);
+    }
     if (s_shot_armed && s_shot_log)
         fprintf(stderr, "%s\n", line);
     if (s_replay_log)
         rlog_append(line);
+    /* Screen-space passes (a few vertices, register combiners): the whole
+     * combiner setup, which decides how a post effect mixes its layers. */
+    if (mode == 2 && b->combiner && b->count <= 8 && ((s_shot_armed && s_shot_log) || s_replay_log)) {
+        const Nv2aCombiner *rc = b->combiner;
+        char rl[2048];
+        int k = 0;
+        uint32_t ns = rc->control & 0xF;
+        k += snprintf(rl + k, sizeof rl - k, "    [RC] ctl=%08X prog=%08X fin=%08X/%08X fc=%08X/%08X",
+                      rc->control, rc->stage_program, rc->final0, rc->final1, rc->final_c0, rc->final_c1);
+        for (i = 0; i < ns && i < 8 && k < (int)sizeof rl - 120; i++)
+            k += snprintf(rl + k, sizeof rl - k, " | %u ci%08X ai%08X co%08X ao%08X k%08X/%08X", i,
+                          rc->color_icw[i], rc->alpha_icw[i], rc->color_ocw[i], rc->alpha_ocw[i],
+                          rc->factor0[i], rc->factor1[i]);
+        for (i = 1; i < 4 && k < (int)sizeof rl - 120; i++) {
+            uint32_t m = (rc->stage_program >> (i * 5)) & 0x1F;
+            const Nv2aTexture *t = b->stages[i];
+            if ((m == 6 || m == 7) && t)
+                k += snprintf(rl + k, sizeof rl - k, " | bump%u m=%g,%g,%g,%g l=%g/%g", i,
+                              t->bump_mat[0], t->bump_mat[1], t->bump_mat[2], t->bump_mat[3],
+                              t->bump_scale, t->bump_offset);
+        }
+        if (s_shot_armed && s_shot_log)
+            fprintf(stderr, "%s\n", rl);
+        if (s_replay_log)
+            rlog_append(rl);
+    }
     if (s_replay_log > 1)
         rbin_draw(b, mode);
 }
