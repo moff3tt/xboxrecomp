@@ -218,10 +218,13 @@ static const char s_hlsl[] =
 "  return clamp(uv, min(bx.xy + h, mid), max(bx.zw - h, mid));\n"
 "}\n"
 "float4 samp(uint st, float2 uv, float2 gx, float2 gy) {\n"
-"  if (st == 0) return T0.SampleGrad(S0, uv, gx, gy);\n"
-"  if (st == 1) return T1.SampleGrad(S1, uv, gx, gy);\n"
-"  if (st == 2) return T2.SampleGrad(S2, uv, gx, gy);\n"
-"  return T3.SampleGrad(S3, uv, gx, gy);\n"
+"  float4 r;\n"
+"  if (st == 0) r = T0.SampleGrad(S0, uv, gx, gy);\n"
+"  else if (st == 1) r = T1.SampleGrad(S1, uv, gx, gy);\n"
+"  else if (st == 2) r = T2.SampleGrad(S2, uv, gx, gy);\n"
+"  else r = T3.SampleGrad(S3, uv, gx, gy);\n"
+"  if (g_tsz[st].z > 0) r.a = 1.0;\n"   /* render target read without alpha */
+"  return r;\n"
 "}\n"
 "float4 sampc(uint st, float3 d, float3 gx, float3 gy) {\n"
 "  if (st == 0) return C0.SampleGrad(S0, d, gx, gy);\n"
@@ -336,7 +339,9 @@ static const char s_hlsl[] =
 "    if (kill) discard;\n"
 "    o = combine(i.c0, i.c1, i.fog, t);\n"
 "  } else if (K_MODE == 1) {\n"
-"    o = i.c0 * T0.Sample(S0, box_clamp(i.t0.xy * g_st[0].xy, i.b0, g_tsz[0].xy));\n"
+"    float4 t0 = T0.Sample(S0, box_clamp(i.t0.xy * g_st[0].xy, i.b0, g_tsz[0].xy));\n"
+"    if (g_tsz[0].z > 0) t0.a = 1.0;\n"
+"    o = i.c0 * t0;\n"
 "  } else {\n"
 "    o = i.c0;\n"
 "  }\n"
@@ -1942,6 +1947,9 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
         }
         tsz[0] = (float)(src->w * s_sx);
         tsz[1] = (float)(src->h * s_sy);
+        /* Sampled as a format without alpha (JSRF's boost blur reads its
+         * scene targets as R5G6B5): alpha is 1, not what the target holds. */
+        tsz[2] = nv2a_tex_color_no_alpha(t->color) ? 1.0f : 0.0f;
         *samp = texture_sampler(t, 0);
         return 1;
     }

@@ -89,6 +89,22 @@ typedef struct {
     uint32_t face_stride;
 } Nv2aTexture;
 
+/* Whether NV097 colour format `color` has no alpha channel, so a texel's
+ * alpha reads as 1: R5G6B5, X1R5G5B5 and X8R8G8B8, swizzled and linear.
+ * A back end that samples its own copy of a render target as the texture
+ * (render to texture) must apply it: the copy's alpha is whatever the draws
+ * into the target left there, which the title's format never shows. */
+static inline int nv2a_tex_color_no_alpha(uint32_t color)
+{
+    switch (color) {
+    case 0x03: case 0x05: case 0x07:       /* X1R5G5B5, R5G6B5, X8R8G8B8 */
+    case 0x1C: case 0x11: case 0x1E:       /* their LIN_ twins */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 typedef struct {
     float    x, y, z;           /* surface pixels; z as the title produced it */
     float    rhw;               /* 1/w, 1 for pre-transformed batches */
