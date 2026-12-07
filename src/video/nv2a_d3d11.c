@@ -50,7 +50,8 @@
  *
  * ponytail: the PVIDEO overlay (fb_present.c fb_overlay) is not composited;
  * mip levels are generated on the GPU rather than read from the title's
- * chain; bump-env/dot-product stage modes read zero, as on the CPU path;
+ * chain; dot-product stage modes read zero, as on the CPU path (which also
+ * reads zero for bump-env, drawn here);
  * swizzled surfaces are not read back; partial depth clears clear the whole
  * depth buffer.
  */
@@ -103,6 +104,8 @@ static const char s_hlsl[] =
 "  uint4  g_ext;     /* w-buffer, sprite-clamp stage mask (gs) */\n"
 "  float4 g_tsz[4];  /* texel grid sprites are clamped to (box_clamp) */\n"
 "  float4 g_ws;      /* Hor+ widescreen: x scale, centre (ndc): hor_plus */\n"
+"  float4 g_bm[4];   /* bump env matrix m00 m01 m10 m11 (stage modes 6, 7) */\n"
+"  float4 g_bl[4];   /* bump env luminance scale, offset (mode 7) */\n"
 "};\n"
 "cbuffer Misc : register(b1) { float4 g_clear; float4 g_uvscale; };\n"
 "Texture2D T0 : register(t0); Texture2D T1 : register(t1);\n"
@@ -318,7 +321,17 @@ static const char s_hlsl[] =
 "      uint mode = (K_PROG >> (st * 5)) & 31;\n"
 "      float4 c = tc[st];\n"
 "      float q = c.w != 0.0 ? c.w : 1.0;\n"
-"      float2 uv = (mode == 3 ? c.xy : c.xy / q) * g_st[st].xy;\n"
+"      float2 uv = mode == 3 ? c.xy : c.xy / q;\n"
+     /* BUMPENVMAP (6, 7): the previous stage's texel is a signed (du, dv)
+      * in its blue and green bytes -- NV2A's V8U8/X8L8V8U8 are the same
+      * bytes as G8B8/X8R8G8B8, read as two's complement -- turned by the
+      * stage's matrix into an offset in this stage's coordinates. */
+"      if ((mode == 6 || mode == 7) && st > 0) {\n"
+"        float2 b8 = round(t[st - 1].bg * 255.0);\n"
+"        float2 d = (b8 >= 128.0 ? b8 - 256.0 : b8) / 127.0;\n"
+"        uv += float2(dot(g_bm[st].xz, d), dot(g_bm[st].yw, d));\n"
+"      }\n"
+"      uv *= g_st[st].xy;\n"
 "      float2 gx = ddx(uv), gy = ddy(uv);\n"
 "      float3 dgx = ddx(c.xyz), dgy = ddy(c.xyz);\n"
 "      if (bx[st].x <= bx[st].z) uv = box_clamp(uv, bx[st], g_tsz[st].xy);\n"
@@ -327,6 +340,9 @@ static const char s_hlsl[] =
 "      else if (mode == 1 || mode == 2 || mode == 3) {\n"
 "        if (mode == 3 && K_CUBE(st)) r = sampc(st, c.xyz, dgx, dgy);\n"
 "        else r = K_TEX(st) ? samp(st, uv, gx, gy) : 1.0;\n"
+"      } else if ((mode == 6 || mode == 7) && st > 0) {\n"
+"        r = K_TEX(st) ? samp(st, uv, gx, gy) : 1.0;\n"
+"        if (mode == 7) r.rgb *= saturate(g_bl[st].x * t[st - 1].r + g_bl[st].y);\n"
 "      } else if (mode == 4) r = saturate(c);\n"
 "      else if (mode == 5) {\n"
 "        [unroll] for (uint j = 0; j < 4; j++) {\n"
@@ -543,6 +559,8 @@ typedef struct {
     uint32_t ext[4];
     float    tsz[4][4];
     float    ws[4];
+    float    bm[4][4];
+    float    bl[4][4];
 } DrawCB;
 
 typedef struct { float clear[4]; float uvscale[4]; } MiscCB;
@@ -3338,9 +3356,15 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         unpack(rc->final_c0, cb.fc0);
         unpack(rc->final_c1, cb.fc1);
         unpack(b->fog_color, cb.fogc);
-        for (st = 0; st < 4; st++)
+        for (st = 0; st < 4; st++) {
             if (bind_stage(st, b->stages[st], rt, 0, srv, srv + 4, &smp[st], cb.st[st], cb.tsz[st]))
                 edge |= 1u << st;
+            if (b->stages[st]) {
+                memcpy(cb.bm[st], b->stages[st]->bump_mat, sizeof cb.bm[st]);
+                cb.bl[st][0] = b->stages[st]->bump_scale;
+                cb.bl[st][1] = b->stages[st]->bump_offset;
+            }
+        }
     } else {
         for (st = 0; st < 4; st++)
             smp[st] = s_samp_linear;

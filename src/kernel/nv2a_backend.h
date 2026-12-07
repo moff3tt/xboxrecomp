@@ -87,6 +87,14 @@ typedef struct {
     uint32_t border_color;      /* FORMAT selects the border colour */
     uint32_t cube;              /* six faces, each `face_stride` bytes apart */
     uint32_t face_stride;
+    /* The stage's bump environment (SET_TEXTURE_SET_BUMP_ENV_MAT/SCALE/
+     * OFFSET), for stage programs BUMPENVMAP (6) and BUMPENVMAP_LUMINANCE
+     * (7): the previous stage's texel, read as signed (du, dv) from its blue
+     * and green channels, moves this stage's coordinates by
+     * (m00 du + m10 dv, m01 du + m11 dv); in mode 7 the colour is then
+     * scaled by scale * L + offset, L being that texel's red channel. */
+    float    bump_mat[4];       /* m00, m01, m10, m11 */
+    float    bump_scale, bump_offset;
 } Nv2aTexture;
 
 /* Whether NV097 colour format `color` has no alpha channel, so a texel's

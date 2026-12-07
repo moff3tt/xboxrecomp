@@ -274,6 +274,8 @@ typedef struct {
     uint32_t border;                    /* SET_TEXTURE_BORDER_COLOR      */
     int      border_color;              /* FORMAT: BORDER reads `border` */
     int      cube;                      /* FORMAT: six faces, not one    */
+    uint32_t bump[6];                   /* BUMPENVMAT00/01/10/11, LSCALE,
+                                         * LOFFSET: float bits            */
     int      valid;
 } Texture;
 
@@ -2363,6 +2365,9 @@ static void backend_texture(const Texture *t, Nv2aTexture *o)
     o->border_color = (uint32_t)t->border_color;
     o->cube   = (uint32_t)t->cube;
     o->face_stride = t->cube ? tex_face_stride(t) : 0;
+    memcpy(o->bump_mat, t->bump, sizeof o->bump_mat);
+    memcpy(&o->bump_scale, &t->bump[4], sizeof o->bump_scale);
+    memcpy(&o->bump_offset, &t->bump[5], sizeof o->bump_offset);
 }
 
 /* The register combiners decide pixel colour in the program and
@@ -4958,6 +4963,11 @@ static void tex_stage_method(uint32_t method, uint32_t param)
         break;
     case 0x1B24:                                  /* SET_TEXTURE_BORDER_COLOR */
         t->border = param;
+        break;
+    case 0x1B38: case 0x1B3C: case 0x1B40: case 0x1B44:   /* SET_TEXTURE_SET_BUMP_ENV_MAT */
+    case 0x1B48:                                  /* SET_TEXTURE_SET_BUMP_ENV_SCALE */
+    case 0x1B4C:                                  /* SET_TEXTURE_SET_BUMP_ENV_OFFSET */
+        t->bump[(reg - 0x1B38) / 4] = param;
         break;
     default:
         break;
