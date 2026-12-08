@@ -117,9 +117,13 @@ int pad_movie_parse(PadMovie *m, const char *text, char *err, size_t errlen)
         size_t n;
 
         line++;
-        hash = memchr(p, '#', (size_t)(eol - p));
-        if (hash)
-            eol = hash;             /* a comment runs to the end of the line */
+        /* A comment runs to the end of the line. '#' starts one only at the
+         * start of a line or after whitespace, so a name like "a#1" survives. */
+        for (hash = p; hash < eol; hash++)
+            if (*hash == '#' && (hash == p || isspace((unsigned char)hash[-1])))
+                break;
+        if (hash < eol)
+            eol = hash;
         while (q < eol && isspace((unsigned char)*q))
             q++;
         if (q == eol)

@@ -235,8 +235,21 @@ static void test_record(void)
     pad_movie_free(&m);
 }
 
+static void test_hash_in_name(void)
+{
+    PadMovie m;
+    char err[128];
+
+    /* '#' starts a comment only at line start or after whitespace */
+    CHECK(pad_movie_parse(&m, "0 mark a#1  # note\n1 wait b#2\n", err, sizeof err) == 2);
+    CHECK(strcmp(m.ev[0].name, "a#1") == 0);
+    CHECK(strcmp(m.ev[1].name, "b#2") == 0);
+    pad_movie_free(&m);
+}
+
 int main(void)
 {
+    test_hash_in_name();
     test_parse();
     test_round_trip();
     test_playback();
