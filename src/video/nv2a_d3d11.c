@@ -3143,6 +3143,47 @@ static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
     return !(x0 <= 1.0f && x1 >= (float)rt->region_w - 1.0f);
 }
 
+/* A pressed flat draw that spans the whole height -- a curtain, a wipe, a
+ * column of a title-screen pattern -- is screen furniture as much as the
+ * full-width quad above, but narrow. On the console nothing of it showed
+ * past the 4:3 frame; under Hor+ the parts placed past the edges (JSRF's
+ * title stripes, parked off screen at guest x -300 and 700+) showed as dark
+ * bars in the side areas. Such a draw gets the 4:3 frame as its scissor
+ * (window_clip). Flat and small as the full-width test reads it: one w (rhw)
+ * at every corner, at most NV2A_VSH_BOX_MAX vertices. 3D next to the camera
+ * that reaches past the top and bottom has w varying across it.
+ * RECOMP_VIDEO_HOR_PLUS_FRAME=0 turns this off. */
+static int s_hp_frame = 1;
+
+static int hor_plus_frame_only(const Rt *rt, const Nv2aBatch *b, int squeezed)
+{
+    float y0 = 1e30f, y1 = -1e30f;
+    uint32_t i;
+
+    if (!squeezed || !s_hp_frame)
+        return 0;
+    if (b->program) {
+        float w0 = b->program->box_w[0], w1 = b->program->box_w[1];
+        if (!b->program->has_box || !(w0 > 0.0f) || w1 - w0 > w0 * 1e-3f)
+            return 0;
+        y0 = b->program->box[1];
+        y1 = b->program->box[3];
+    } else if (b->vertices && b->count <= NV2A_VSH_BOX_MAX) {
+        float r0 = 1e30f, r1 = -1e30f;
+        for (i = 0; i < b->count; i++) {
+            if (b->vertices[i].y < y0) y0 = b->vertices[i].y;
+            if (b->vertices[i].y > y1) y1 = b->vertices[i].y;
+            if (b->vertices[i].rhw < r0) r0 = b->vertices[i].rhw;
+            if (b->vertices[i].rhw > r1) r1 = b->vertices[i].rhw;
+        }
+        if (!(r0 > 0.0f) || r1 - r0 > r0 * 1e-3f)
+            return 0;
+    } else {
+        return 0;
+    }
+    return y0 <= 1.0f && y1 >= (float)rt->region_h - 1.0f;
+}
+
 /* A draw across the whole width of a screen-shaped target that samples a
  * render target shows that target's picture across the screen (JSRF's
  * boost draws the scene only into a square target and pastes it over the
@@ -3177,7 +3218,7 @@ static void hp_mark_sources(const Rt *rt, const Nv2aBatch *b, int squeezed)
  * the draws it confines. RECOMP_GPU_WINDOW_CLIP=0 ignores it. */
 static int s_window_clip = 1;
 static void window_clip(const Nv2aRenderState *rs, const Nv2aSurface *s, const Rt *rt,
-                        int squeezed)
+                        int squeezed, int frame)
 {
     uint32_t x0 = rs->window_clip_h & 0xFFFu, x1 = (rs->window_clip_h >> 16) & 0xFFFu;
     uint32_t y0 = rs->window_clip_v & 0xFFFu, y1 = (rs->window_clip_v >> 16) & 0xFFFu;
@@ -3185,11 +3226,16 @@ static void window_clip(const Nv2aRenderState *rs, const Nv2aSurface *s, const R
     D3D11_RECT sc;
 
     if (!s_window_clip || rs->window_clip_type != 0
-        || (!rs->window_clip_h && !rs->window_clip_v) || x1 < x0 || y1 < y0)
+        || (!rs->window_clip_h && !rs->window_clip_v) || x1 < x0 || y1 < y0) {
+        if (!frame)
+            return;
+        /* hor_plus_frame_only: the whole 4:3 surface, pressed. */
+        x0 = s->clip_x; x1 = s->clip_x + s->width - 1;
+        y0 = s->clip_y; y1 = s->clip_y + s->height - 1;
+    } else if (!frame && x0 <= s->clip_x && y0 <= s->clip_y
+               && x1 + 1 >= s->clip_x + s->width && y1 + 1 >= s->clip_y + s->height) {
         return;
-    if (x0 <= s->clip_x && y0 <= s->clip_y
-        && x1 + 1 >= s->clip_x + s->width && y1 + 1 >= s->clip_y + s->height)
-        return;
+    }
     fx0 = (float)x0;
     fx1 = (float)(x1 + 1);
     if (squeezed) {
@@ -3414,7 +3460,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11PixelShader *ps;
     PsVariant *psv;
     float bf[4];
-    int st, mode, cull = 0, squeezed;
+    int st, mode, cull = 0, squeezed, frame;
     uint32_t edge = 0;
 
     if (!b->count || !ensure_device() || (b->program && !s_vs_cur))
@@ -3473,6 +3519,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     cb.flags[3] = (uint32_t)mode;
     cb.ext[1] = s_edge_clamp && mode ? edge : 0u;
     squeezed = hor_plus_squeeze(rt, b);
+    frame = hor_plus_frame_only(rt, b, squeezed);
     hp_mark_sources(rt, b, squeezed);
     if ((s_shot_armed && s_shot_log) || s_replay_log)
         draw_log(s, b, mode, squeezed);
@@ -3594,7 +3641,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         ps_check(psv, rt, b);
     }
     set_target(rt, zb, s->clip_x, s->clip_y, s->width, s->height);
-    window_clip(rs, s, rt, cb.ws[0] != 1.0f);
+    window_clip(rs, s, rt, cb.ws[0] != 1.0f, frame);
     /* The slope term: factor * the polygon's depth slope per guest pixel. The
      * rasteriser's slope is per drawn pixel, in stored (reversed) units. */
     ID3D11DeviceContext_RSSetState(s_ctx,
@@ -3616,7 +3663,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (s_shot_armed && s_shot_log && s_pick[0] >= 0)
     {
         pick_probe(b, &bd, &dd, rs->stencil_ref & 0xFF, bf, rt, zb, s);
-        window_clip(rs, s, rt, cb.ws[0] != 1.0f);
+        window_clip(rs, s, rt, cb.ws[0] != 1.0f, frame);
     }
     if (b->program)
         vsh_draw(b->program);
@@ -5094,6 +5141,8 @@ int nv2a_d3d11_install(void)
     s_screen_offset = (e = getenv("RECOMP_GPU_SCREEN_OFFSET")) != NULL ? (float)atof(e) : 0.0f;
     if ((e = getenv("RECOMP_GPU_WINDOW_CLIP")) != NULL && e[0] == '0')
         s_window_clip = 0;
+    if ((e = getenv("RECOMP_VIDEO_HOR_PLUS_FRAME")) != NULL && e[0] == '0')
+        s_hp_frame = 0;
     s_pick_black = (e = getenv("RECOMP_GPU_PICK")) != NULL && strcmp(e, "black") == 0;
     if (!s_pick_black && (e = getenv("RECOMP_GPU_PICK")) != NULL && sscanf(e, "%d,%d,%d,%d", &s_pick[0], &s_pick[1], &s_pick[2], &s_pick[3]) < 2)
         s_pick[0] = -1;
