@@ -4964,10 +4964,14 @@ static void tex_stage_method(uint32_t method, uint32_t param)
     case 0x1B24:                                  /* SET_TEXTURE_BORDER_COLOR */
         t->border = param;
         break;
-    case 0x1B38: case 0x1B3C: case 0x1B40: case 0x1B44:   /* SET_TEXTURE_SET_BUMP_ENV_MAT */
-    case 0x1B48:                                  /* SET_TEXTURE_SET_BUMP_ENV_SCALE */
-    case 0x1B4C:                                  /* SET_TEXTURE_SET_BUMP_ENV_OFFSET */
-        t->bump[(reg - 0x1B38) / 4] = param;
+    case 0x1B28: case 0x1B2C: case 0x1B30: case 0x1B34:   /* SET_TEXTURE_SET_BUMP_ENV_MAT */
+        t->bump[(reg - 0x1B28) / 4] = param;
+        break;
+    case 0x1B38:                                  /* SET_TEXTURE_SET_BUMP_ENV_SCALE */
+        t->bump[4] = param;
+        break;
+    case 0x1B3C:                                  /* SET_TEXTURE_SET_BUMP_ENV_OFFSET */
+        t->bump[5] = param;
         break;
     default:
         break;
