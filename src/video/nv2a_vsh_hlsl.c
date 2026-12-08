@@ -195,7 +195,7 @@ static const char k_entries[] =
 "  PI o; precise float4 P;\n"
 "  run(id, P, o.c0, o.c1, o.t0, o.t1, o.t2, o.t3, o.fog);\n"
 "  float w = P.w;\n"
-"  float2 ndc = P.xy * g_vp.xy + float2(-1.0, 1.0);\n"
+"  float2 ndc = P.xy * g_vp.xy + float2(-1.0, 1.0) + g_ws.zw;\n"
 "  ndc.x = (ndc.x - g_ws.y) * g_ws.x + g_ws.y;\n"
 "  float z = (g_vp.w - P.z) * g_vp.z;\n"   /* reversed: see nv2a_d3d11.c zb_get */
 "  precise float4 p = float4(ndc * w, z * w, w);\n"

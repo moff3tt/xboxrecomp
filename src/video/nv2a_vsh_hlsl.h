@@ -32,7 +32,7 @@
 
 /* Bumped whenever the generated text changes, so on-disk shader caches made
  * by an older generator are not used. */
-#define NV2A_VSH_HLSL_VERSION 13u   /* 13: g_ws (Hor+ squeeze) */
+#define NV2A_VSH_HLSL_VERSION 14u   /* 14: g_ws.zw (screen offset) */
 
 /* Writes the shader source for program[0..n) (n instructions, the last one
  * FINAL) with inputs fetched as attr_key[16] says. Entry points: "vs" (for

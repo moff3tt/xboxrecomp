@@ -103,7 +103,7 @@ static const char s_hlsl[] =
 "  float4 g_st[4];   /* uv scale, has texture, cube */\n"
 "  uint4  g_ext;     /* w-buffer, sprite-clamp stage mask (gs) */\n"
 "  float4 g_tsz[4];  /* texel grid sprites are clamped to (box_clamp) */\n"
-"  float4 g_ws;      /* Hor+ widescreen: x scale, centre (ndc): hor_plus */\n"
+"  float4 g_ws;      /* Hor+ widescreen: x scale, centre (ndc): hor_plus; zw: screen offset (ndc) */\n"
 "  float4 g_bm[4];   /* bump env matrix m00 m01 m10 m11 (stage modes 6, 7) */\n"
 "  float4 g_bl[4];   /* bump env luminance scale, offset (mode 7) */\n"
 "};\n"
@@ -152,7 +152,7 @@ static const char s_hlsl[] =
 "  o.b0 = NO_BOX; o.b1 = NO_BOX; o.b2 = NO_BOX; o.b3 = NO_BOX;\n"
 "  float rhw = i.pos.w;\n"
 "  float w = (rhw > 0.0 && rhw < 1e30) ? 1.0 / rhw : 1.0;\n"
-"  float2 ndc = i.pos.xy * g_vp.xy + float2(-1.0, 1.0);\n"
+"  float2 ndc = i.pos.xy * g_vp.xy + float2(-1.0, 1.0) + g_ws.zw;\n"
 "  ndc.x = (ndc.x - g_ws.y) * g_ws.x + g_ws.y;\n"
 "  float z = saturate((g_vp.w - i.pos.z) * g_vp.z);\n"
 "  o.p = float4(ndc * w, z * w, w);\n"
@@ -645,6 +645,7 @@ static float                     s_blend_zbias;
  * Such draws are also left out of RECOMP_GPU_BLEND_ZBIAS (they blend
  * ZERO/ONE), which moved them toward the eye: the losing direction. */
 static float                     s_volume_zbias;
+static float                     s_screen_offset; /* RECOMP_GPU_SCREEN_OFFSET */
 static int stencil_volume(const Nv2aRenderState *rs)
 {
     return rs->stencil_enable && rs->depth_test_enable && !rs->depth_write
@@ -3479,6 +3480,23 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     cb.vp[0] = 2.0f / (float)rt->w;
     cb.vp[1] = -2.0f / (float)rt->h;
     cb.ws[0] = 1.0f;
+    /* The title's screen-space offset (RECOMP_GPU_SCREEN_OFFSET; the Xbox
+     * D3D runtime adds 0.53125 to D3D-style coordinates, so that pixel i
+     * samples at D3D x = i) leaves 2D quad edges exactly on sample points:
+     * a full-screen cover drawn from 0.53125 misses D3D11's first row and
+     * column (centres at +0.5), and at scale N half of each edge pixel.
+     * Without MSAA, moving positions back by offset - 0.5/N keeps the
+     * NV2A's sample point for the first of each pixel's N x N, and an edge
+     * on it is a tie the top-left rule settles as the console does: at
+     * scale 1 the sampling is the console's. MSAA samples spread over the
+     * pixel, so an edge through its centre covers half of them: there the
+     * whole offset comes off, and the edges sit on pixel boundaries (the
+     * samples half a guest pixel past the console's). */
+    if (s_screen_offset != 0.0f) {
+        float k = s_msaa > 1 ? 0.0f : 0.5f;
+        cb.ws[2] = -(s_screen_offset - k / (float)s_sx) * cb.vp[0];
+        cb.ws[3] = -(s_screen_offset - k / (float)s_sy) * cb.vp[1];
+    }
     if (squeezed) {
         cb.ws[0] = 0.75f;
         cb.ws[1] = (float)rt->region_w / (float)rt->w - 1.0f;
@@ -5073,6 +5091,7 @@ int nv2a_d3d11_install(void)
     s_poly_offset = !((e = getenv("RECOMP_GPU_POLY_OFFSET")) != NULL && e[0] == '0');
     s_blend_zbias = (e = getenv("RECOMP_GPU_BLEND_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
     s_volume_zbias = (e = getenv("RECOMP_GPU_VOLUME_ZBIAS")) != NULL ? (float)atof(e) : 0.0f;
+    s_screen_offset = (e = getenv("RECOMP_GPU_SCREEN_OFFSET")) != NULL ? (float)atof(e) : 0.0f;
     if ((e = getenv("RECOMP_GPU_WINDOW_CLIP")) != NULL && e[0] == '0')
         s_window_clip = 0;
     s_pick_black = (e = getenv("RECOMP_GPU_PICK")) != NULL && strcmp(e, "black") == 0;
