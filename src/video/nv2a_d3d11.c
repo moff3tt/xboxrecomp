@@ -981,6 +981,7 @@ typedef struct {
     ID3D11Texture2D          *copy;     /* sampled while bound: a snapshot */
     ID3D11ShaderResourceView *copy_srv;
     uint32_t copy_seq;
+    int hp_screen;                      /* Hor+: shown across a 4:3 screen (hp_mark_sources) */
 } Rt;
 
 typedef struct {
@@ -1059,6 +1060,22 @@ static int make_color_tex(uint32_t w, uint32_t h, UINT bind, ID3D11Texture2D **t
  * present, a readback. */
 static unsigned s_rt_made, s_zb_made, s_rt_snaps;  /* since the last flip, for [HITCH] */
 
+/* Addresses of targets Hor+ has seen shown across the screen: a target is
+ * freed when unused for a while, and one made again at the same address
+ * starts pressed, not a frame late (each boost began with a stretched frame). */
+#define HP_VAS 16
+static uint32_t s_hp_vas[HP_VAS];
+static unsigned s_hp_nvas;
+
+static int hp_va_marked(uint32_t va)
+{
+    unsigned i;
+    for (i = 0; i < s_hp_nvas && i < HP_VAS; i++)
+        if (s_hp_vas[i] == va)
+            return 1;
+    return 0;
+}
+
 static int rt_create(Rt *rt, uint32_t w, uint32_t h)
 {
     ID3D11Texture2D *draw;
@@ -1135,6 +1152,7 @@ static Rt *rt_get(const Nv2aSurface *s)
             blit_into(rt, old.w * s_sx, old.h * s_sy);
         rt->va = old.va;
         rt->region_w = old.region_w; rt->region_h = old.region_h;
+        rt->hp_screen = old.hp_screen;
         rt->mem_hash = old.mem_hash;
         rt_release(&old);
     }
@@ -1156,6 +1174,7 @@ static Rt *rt_get(const Nv2aSurface *s)
             return NULL;
         }
         rt->va = s->color_va;
+        rt->hp_screen = hp_va_marked(rt->va);
         rt->mem_hash = rt_mem_hash(rt);
         {
             static const float zero[4] = {0, 0, 0, 0};
@@ -3088,8 +3107,10 @@ static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
 
     if (!s_hor_plus || !rt->region_w || !rt->region_h)
         return 0;
-    /* 4:3 surfaces only: render-to-texture targets keep their mapping. */
-    if ((uint64_t)rt->region_w * rt->aa_sy * 3u != (uint64_t)rt->region_h * rt->aa_sx * 4u)
+    /* 4:3 surfaces only: render-to-texture targets keep their mapping,
+     * unless the title shows one across the screen (hp_mark_sources). */
+    if (!rt->hp_screen
+        && (uint64_t)rt->region_w * rt->aa_sy * 3u != (uint64_t)rt->region_h * rt->aa_sx * 4u)
         return 0;
     /* A quad across the whole width -- a fade, a tint, a copy of the frame
      * -- stays across the whole (16:9) width. Such a quad is flat on the
@@ -3119,6 +3140,32 @@ static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
         return 1;
     }
     return !(x0 <= 1.0f && x1 >= (float)rt->region_w - 1.0f);
+}
+
+/* A draw across the whole width of a screen-shaped target that samples a
+ * render target shows that target's picture across the screen (JSRF's
+ * boost draws the scene only into a square target and pastes it over the
+ * frame). Under Hor+ the scene in it must be the widened one, so from then
+ * on draws into it are pressed as draws into the screen are; left alone it
+ * held the 4:3 view, stretched to 16:9 for as long as the effect lasted. */
+static void hp_mark_sources(const Rt *rt, const Nv2aBatch *b, int squeezed)
+{
+    const Nv2aTexture *t;
+    Rt *src;
+    int st;
+
+    if (!s_hor_plus || squeezed || !rt->region_w || !rt->region_h
+        || (!rt->hp_screen
+            && (uint64_t)rt->region_w * rt->aa_sy * 3u != (uint64_t)rt->region_h * rt->aa_sx * 4u))
+        return;
+    for (st = 0; st < 4; st++) {
+        t = b->combiner ? b->stages[st] : (st == 0 ? b->texture : NULL);
+        if (!t || t->cube || (src = rt_find(t->offset)) == NULL || src == rt)
+            continue;
+        if (!src->hp_screen && !hp_va_marked(src->va))
+            s_hp_vas[s_hp_nvas++ % HP_VAS] = src->va;
+        src->hp_screen = 1;
+    }
 }
 
 /* The title's window clip (Nv2aRenderState.window_clip_*), as a scissor
@@ -3366,7 +3413,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11PixelShader *ps;
     PsVariant *psv;
     float bf[4];
-    int st, mode, cull = 0;
+    int st, mode, cull = 0, squeezed;
     uint32_t edge = 0;
 
     if (!b->count || !ensure_device() || (b->program && !s_vs_cur))
@@ -3424,13 +3471,15 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
     cb.flags[3] = (uint32_t)mode;
     cb.ext[1] = s_edge_clamp && mode ? edge : 0u;
+    squeezed = hor_plus_squeeze(rt, b);
+    hp_mark_sources(rt, b, squeezed);
     if ((s_shot_armed && s_shot_log) || s_replay_log)
-        draw_log(s, b, mode, hor_plus_squeeze(rt, b));
+        draw_log(s, b, mode, squeezed);
     cb.ext[0] = rs->w_buffer && zb && (rs->depth_test_enable || rs->depth_write) ? 1u : 0u;
     cb.vp[0] = 2.0f / (float)rt->w;
     cb.vp[1] = -2.0f / (float)rt->h;
     cb.ws[0] = 1.0f;
-    if (hor_plus_squeeze(rt, b)) {
+    if (squeezed) {
         cb.ws[0] = 0.75f;
         cb.ws[1] = (float)rt->region_w / (float)rt->w - 1.0f;
     }
