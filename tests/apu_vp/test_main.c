@@ -656,6 +656,32 @@ static void voice_on_during_cut_stays_listed(void)
     voice_on_during_cut(0x07, 0x03, 0x30);      /* new voice after the walk's prev */
 }
 
+/* While the front end is trapped the title's methods queue. A method that
+ * arrives with the queue full must run after the queued ones, not ahead of
+ * them; and a reset drops what is queued. */
+static void fe_queue_keeps_order_and_resets(void)
+{
+    static MCPXAPUState d;
+    uint32_t a, v;
+
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_FECTL] = NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    for (int i = 0; i < FE_QUEUE_MAX; i++)
+        mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x100 + i, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x7777, 4);
+    d.regs[NV_PAPU_FECTL] = 0;                      /* the ISR resumes */
+    mcpx_apu_fe_resumed(&d);
+    CHECK(d.regs[NV_PAPU_FEAV] == 0x7777,
+          "overflowing method did not run last (FEAV 0x%X)", d.regs[NV_PAPU_FEAV]);
+
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_FECTL] = NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x55, 4);
+    CHECK(mcpx_apu_fe_queued(&a, &v) == 1, "method was not queued");
+    mcpx_apu_vp_reset(&d);
+    CHECK(mcpx_apu_fe_queued(&a, &v) == 0, "reset kept the queued method");
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -673,6 +699,7 @@ int main(void)
     lost_chain_goes_back_whole();
     stopped_voice_removed_stays_out();
     voice_on_during_cut_stays_listed();
+    fe_queue_keeps_order_and_resets();
 
     free(s_ram);
     if (s_failures) {

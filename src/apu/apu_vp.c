@@ -677,6 +677,8 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
             if (!warned++)
                 fprintf(stderr, "[APU] front end trapped with %d methods queued;"
                                 " running the rest at once\n", s_feq_n);
+            /* Run the queued methods first: this one must not pass them. */
+            fe_drain(d);
         }
         fe_method(d, (uint32_t)addr, (uint32_t)val);
     }
@@ -2207,6 +2209,10 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset((void *)d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
     d->vp.idle_trap_last = 0xFFFF;
     vp_orphans_reset();
+    /* Methods queued behind a trap belong to the state being reset. */
+    AcquireSRWLockExclusive(&s_fe_lock);
+    s_feq_n = 0;
+    ReleaseSRWLockExclusive(&s_fe_lock);
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }
