@@ -343,7 +343,7 @@ static const char s_hlsl[] =
 "        else r = K_TEX(st) ? samp(st, uv, gx, gy) : 1.0;\n"
 "      } else if ((mode == 6 || mode == 7) && st > 0) {\n"
 "        r = K_TEX(st) ? samp(st, uv, gx, gy) : 1.0;\n"
-"        if (mode == 7) r.rgb *= saturate(g_bl[st].x * t[st - 1].r + g_bl[st].y);\n"
+"        if (mode == 7) r *= g_bl[st].x * t[st - 1].r + g_bl[st].y;\n"
 "      } else if (mode == 4) r = saturate(c);\n"
 "      else if (mode == 5) {\n"
 "        [unroll] for (uint j = 0; j < 4; j++) {\n"
