@@ -124,6 +124,40 @@ static DWORD merged_state(XINPUT_STATE *out)
     return any ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
 
+#ifdef _WIN32
+extern void *xbox_FramebufferWindowHandle(void);
+
+/* RECOMP_CLOSE_CONFIRM=1: holding Back and Start together for a second asks
+ * to quit, the pad's counterpart of holding Esc (fb_present.c). It posts
+ * WM_CLOSE, so the same "Quit the game?" prompt answers it. Read off the
+ * merged state, so any connected pad works. */
+static void pad_quit_combo(WORD buttons)
+{
+    static DWORD t0;
+    static int fired;
+    static int on = -1;
+    const WORD both = XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_CLOSE_CONFIRM");
+        on = e && *e && *e != '0';
+    }
+    if (!on)
+        return;
+    if ((buttons & both) != both) {
+        t0 = 0;
+        fired = 0;
+    } else if (!t0) {
+        t0 = GetTickCount() | 1;
+    } else if (!fired && GetTickCount() - t0 >= 1000) {
+        HWND h = (HWND)xbox_FramebufferWindowHandle();
+        fired = 1;
+        if (h)
+            PostMessageA(h, WM_CLOSE, 0, 0);
+    }
+}
+#endif
+
 void xbox_InputInit(void)
 {
     for (DWORD i = 0; i < XBOX_MAX_CONTROLLERS; i++) {
@@ -161,6 +195,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     g_controller_connected[dwPort] = TRUE;
     g_last_packet[dwPort] = xi_state.dwPacketNumber;
+    if (dwPort == 0)
+        pad_quit_combo(xi_state.Gamepad.wButtons);
 
     memset(pState, 0, sizeof(XBOX_INPUT_STATE));
     pState->dwPacketNumber = xi_state.dwPacketNumber;
