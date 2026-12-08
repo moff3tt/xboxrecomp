@@ -2062,24 +2062,36 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              * the ones still active too, and ending the walk at an active
              * one cut off the voices behind it for good, the one the title
              * waited on among them (JSRF froze, 3D list 7 -> 3 -> 3, idle
-             * 0x21 behind 3 never reached). vp_orphans puts those back. */
+             * 0x21 behind 3 never reached). vp_orphans puts those back.
+             * The walk read the links without s_fe_lock, so a VOICE_ON may
+             * have put a voice in front of v since (on top, or after prev):
+             * the voice cut loose is whichever one links to v now, found
+             * again under the lock. Cutting at the walk's prev dropped the
+             * new voice, which the walk never saw, so vp_orphans could not
+             * put it back. */
             if (d->regs[next] == v) {
                 d->regs[next] = 0xFFFF;
                 {
                     static unsigned healed;
                     AcquireSRWLockExclusive(&s_fe_lock);
-                    if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == v) {
-                        if (prev == 0xFFFF)
-                            d->regs[top] = 0xFFFF;
-                        else
-                            voice_set_mask(d, prev, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
-                                           0xFFFF);
-                        if (++healed <= 20)
-                            fprintf(stderr, "[APU] list %d: %s voice %04X links to itself"
-                                            " but is still listed after %04X: unlinked (%u)\n",
-                                    list, idle ? "idle" : "active", v, prev, healed);
+                    if (vp_link(d, v) == v) {
+                        uint16_t p = 0xFFFF, t = (uint16_t)d->regs[top];
+                        for (int j = 0; t != v && t != 0xFFFF && j < MCPX_HW_MAX_VOICES; j++) {
+                            p = t;
+                            t = vp_link(d, t);
+                        }
+                        if (t == v) {
+                            if (p == 0xFFFF)
+                                d->regs[top] = 0xFFFF;
+                            else
+                                voice_set_mask(d, p, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                                               0xFFFF);
+                            if (++healed <= 20)
+                                fprintf(stderr, "[APU] list %d: %s voice %04X links to itself"
+                                                " but is still listed after %04X: unlinked (%u)\n",
+                                        list, idle ? "idle" : "active", v, p, healed);
+                        }
                     }
                     ReleaseSRWLockExclusive(&s_fe_lock);
                     break;

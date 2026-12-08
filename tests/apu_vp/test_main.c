@@ -22,6 +22,9 @@
  *     itself, so the voices behind it were never reached or trapped.
  *   - lost_chain_*: voices cut off from their list stayed out for good, or
  *     went back one by one in handle order (RECOMP_APU_ORPHANS).
+ *   - voice_on_during_cut_*: the self-link cut cleared the walk's own
+ *     predecessor's link (or the top), dropping a voice a VOICE_ON had put
+ *     in front of the self-linked voice since the walk read the links.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -555,6 +558,104 @@ static void stopped_voice_removed_stays_out(void)
           "stopped voice 0x2C was put back after 0x10 (link 0x%X)", vp_link(&d, 0x10));
 }
 
+/* The walk reads a list's links without s_fe_lock, then takes it to cut out a
+ * voice linked to itself. A VOICE_ON from the title's thread in between can
+ * put a new voice in front of that voice: on top of the list, or after the
+ * voice the walk read before it. The cut must fall in front of the
+ * self-linked voice as the list is now, behind the new voice: cutting at the
+ * walk's own predecessor (or clearing the top) dropped the new voice, which
+ * the walk had never seen, so the orphan pass could not put it back -- an
+ * active voice in no list that DirectSound waits on for ever.
+ *
+ * The test holds s_fe_lock while a second thread runs the frame: the walk
+ * reaches the self-linked voice and blocks; the VOICE_ON runs then, as a
+ * title method would under the lock, and the lock is let go. */
+static MCPXAPUState s_cut_d;
+static float s_cut_mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+
+static DWORD WINAPI cut_race_frame(LPVOID arg)
+{
+    (void)arg;
+    mcpx_apu_vp_frame(&s_cut_d, s_cut_mixbins);
+    return 0;
+}
+
+static void voice_on_during_cut(uint16_t before, uint16_t self, uint16_t added)
+{
+    MCPXAPUState *d = &s_cut_d;
+    volatile uint32_t *regs = d->regs;
+    HANDLE t;
+    int reached = 0;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(d, 0, sizeof(*d));
+    vp_orphans_reset();
+    d->regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d->regs[NV_PAPU_VPSGEADDR] = SGE_BASE;
+    d->regs[NV_PAPU_TVL2D] = 0xFFFF;
+    d->regs[NV_PAPU_TVL3D] = before != 0xFFFF ? before : self;
+    d->regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d->vp.idle_trap_last = 0xFFFF;
+    if (before != 0xFFFF) {
+        voice_set_mask(d, before, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, self);
+        voice_set_mask(d, before, NV_PAVS_VOICE_PAR_STATE,
+                       NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+        voice_set_mask(d, before, NV_PAVS_VOICE_PAR_STATE,
+                       NV_PAVS_VOICE_PAR_STATE_PAUSED, 1);
+    }
+    voice_set_mask(d, self, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, self);
+    voice_set_mask(d, added, NV_PAVS_VOICE_PAR_STATE,
+                   NV_PAVS_VOICE_PAR_STATE_PAUSED, 1);   /* stays active once on */
+
+    AcquireSRWLockExclusive(&s_fe_lock);
+    t = CreateThread(NULL, 0, cut_race_frame, NULL, 0, NULL);
+    /* The walk stores NVL3D = 0xFFFF on the self-linked voice, just before
+     * it takes the lock: its reads of the links are done by then. */
+    for (DWORD start = GetTickCount(); GetTickCount() - start < 5000; ) {
+        if (regs[NV_PAPU_CVL3D] == self && regs[NV_PAPU_NVL3D] == 0xFFFF) {
+            reached = 1;
+            break;
+        }
+        SwitchToThread();
+    }
+    /* The title's VOICE_ON: on top of the 3D list, or after `before`. */
+    d->regs[NV_PAPU_FEAV] = before != 0xFFFF
+        ? (NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT << 16) | before
+        : (2u << 16);                                    /* list 2: 3D */
+    fe_method(d, NV1BA0_PIO_VOICE_ON, added);
+    ReleaseSRWLockExclusive(&s_fe_lock);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    CHECK(reached, "the walk never reached self-linked voice 0x%X", self);
+
+    for (int f = 0; f < 4; f++)
+        mcpx_apu_vp_frame(d, s_cut_mixbins);
+    {
+        uint16_t want[2] = { before, added }, got[3] = { 0xFFFF, 0xFFFF, 0xFFFF };
+        uint16_t h = (uint16_t)d->regs[NV_PAPU_TVL3D];
+        int n = 0, ok;
+        for (; h != 0xFFFF && n < 3; h = vp_link(d, h))
+            got[n++] = h;
+        if (before != 0xFFFF)
+            ok = n == 2 && got[0] == want[0] && got[1] == want[1];
+        else
+            ok = n == 1 && got[0] == added;
+        CHECK(ok, "3D list after a VOICE_ON of 0x%X %s 0x%X during the cut: "
+                  "%04X %04X %04X (n %d), expected %s0x%X alone",
+              added, before != 0xFFFF ? "after" : "on top, in front of",
+              before != 0xFFFF ? before : self, got[0], got[1], got[2], n,
+              before != 0xFFFF ? "the first voice then " : "", added);
+    }
+}
+
+static void voice_on_during_cut_stays_listed(void)
+{
+    voice_on_during_cut(0xFFFF, 0x17, 0x30);    /* new voice on top */
+    voice_on_during_cut(0x07, 0x03, 0x30);      /* new voice after the walk's prev */
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -571,6 +672,7 @@ int main(void)
     active_self_link_frees_the_rest();
     lost_chain_goes_back_whole();
     stopped_voice_removed_stays_out();
+    voice_on_during_cut_stays_listed();
 
     free(s_ram);
     if (s_failures) {
@@ -585,6 +687,7 @@ int main(void)
          "a stream voice passes through an empty segment list; "
          "an active voice DirectSound took out frees the voices behind it; "
          "a stopped voice DirectSound removed stays out; "
-         "a chain cut off from its list goes back whole.");
+         "a chain cut off from its list goes back whole; "
+         "a voice started during a self-link cut stays listed.");
     return 0;
 }
