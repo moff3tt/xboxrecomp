@@ -3246,13 +3246,15 @@ static void window_clip(const Nv2aRenderState *rs, const Nv2aSurface *s, const R
     }
     fx0 = (float)x0;
     fx1 = (float)(x1 + 1);
+    /* Clamp to the surface clip before pressing: an oversized clip must end
+     * at the edge of the 4:3 frame, not at the edge of the widened target. */
+    if (fx0 < (float)s->clip_x) fx0 = (float)s->clip_x;
+    if (fx1 > (float)(s->clip_x + s->width)) fx1 = (float)(s->clip_x + s->width);
     if (squeezed) {
         float c = (float)rt->region_w * 0.5f;
         fx0 = (fx0 - c) * 0.75f + c;
         fx1 = (fx1 - c) * 0.75f + c;
     }
-    if (fx0 < (float)s->clip_x) fx0 = (float)s->clip_x;
-    if (fx1 > (float)(s->clip_x + s->width)) fx1 = (float)(s->clip_x + s->width);
     if (y0 < s->clip_y) y0 = s->clip_y;
     if (y1 + 1 > s->clip_y + s->height) y1 = s->clip_y + s->height - 1;
     sc.left = (LONG)(fx0 * s_sx + 0.5f);
