@@ -59,6 +59,7 @@
 
 #if !defined(_WIN32)
 int nv2a_d3d11_install(void) { return 0; }
+void nv2a_d3d11_hor_plus_frame(int on) { (void)on; }
 #else
 
 #define COBJMACROS
@@ -3152,15 +3153,22 @@ static int hor_plus_squeeze(const Rt *rt, const Nv2aBatch *b)
  * (window_clip). Flat and small as the full-width test reads it: one w (rhw)
  * at every corner, at most NV2A_VSH_BOX_MAX vertices. 3D next to the camera
  * that reaches past the top and bottom has w varying across it.
- * RECOMP_VIDEO_HOR_PLUS_FRAME=0 turns this off. */
-static int s_hp_frame = 1;
+ * RECOMP_VIDEO_HOR_PLUS_FRAME=0 turns this off; a title patch can also turn
+ * it on only where it knows such draws are furniture (nv2a_d3d11.h). */
+static int s_hp_frame = 1;            /* the switch */
+static volatile LONG s_hp_frame_on = 1;   /* nv2a_d3d11_hor_plus_frame */
+
+void nv2a_d3d11_hor_plus_frame(int on)
+{
+    InterlockedExchange(&s_hp_frame_on, on ? 1 : 0);
+}
 
 static int hor_plus_frame_only(const Rt *rt, const Nv2aBatch *b, int squeezed)
 {
     float y0 = 1e30f, y1 = -1e30f;
     uint32_t i;
 
-    if (!squeezed || !s_hp_frame)
+    if (!squeezed || !s_hp_frame || !s_hp_frame_on)
         return 0;
     if (b->program) {
         float w0 = b->program->box_w[0], w1 = b->program->box_w[1];
