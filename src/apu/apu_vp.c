@@ -1883,7 +1883,10 @@ void mcpx_apu_dump_voices(const char *why)
  * missing from it for two frames in a row while the front end runs, and not
  * removed by DirectSound (removed ones link to themselves, active or not)
  * is put back at the end of its list, a lost chain whole and in its own
- * order. RECOMP_APU_ORPHANS=0 leaves them out. */
+ * order -- but only a chain with a voice still active in it: a stopped voice
+ * is idle, and another DirectSound version may take one out without
+ * self-linking it, which must not bring it back. RECOMP_APU_ORPHANS=0 leaves
+ * them out. */
 static int8_t  s_last_list[MCPX_HW_MAX_VOICES];   /* list the walk last saw a voice in, -1 none */
 static uint8_t s_orphan_frames[MCPX_HW_MAX_VOICES];
 static int     s_orphan_fix = -1;
@@ -1955,6 +1958,29 @@ static void vp_orphans(MCPXAPUState *d, const bool *seen)
 
         if (!lost[head] || pointed[head])
             continue;
+        /* Only a chain with an active voice is put back. The head may be idle
+         * (JSRF's 0x21 waited on an idle voice ahead of an active one), so
+         * any active voice in the chain restores all of it; a chain of idle
+         * voices is DirectSound's own removal and is forgotten. */
+        for (v = (uint16_t)head, i = 0; v < MCPX_HW_MAX_VOICES && lost[v]
+                                        && s_last_list[v] == list
+                                        && i < MCPX_HW_MAX_VOICES; v = vp_link(d, v), i++)
+            if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                               NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
+                break;
+        if (!(v < MCPX_HW_MAX_VOICES && lost[v] && s_last_list[v] == list
+              && i < MCPX_HW_MAX_VOICES)) {
+            for (v = (uint16_t)head, i = 0; v < MCPX_HW_MAX_VOICES && lost[v]
+                                            && s_last_list[v] == list
+                                            && i < MCPX_HW_MAX_VOICES; i++) {
+                uint16_t nx = vp_link(d, v);
+                lost[v] = false;
+                s_last_list[v] = -1;
+                s_orphan_frames[v] = 0;
+                v = nx;
+            }
+            continue;
+        }
         t = (uint16_t)d->regs[voice_list_regs[list].top];
         for (i = 0; t != 0xFFFF && i < MCPX_HW_MAX_VOICES; i++) {
             tail = t;

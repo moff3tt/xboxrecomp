@@ -513,6 +513,48 @@ static void lost_chain_goes_back_whole(void)
     CHECK(vp_link(&d, 0x2A) == 0xFFFF, "the list does not end at 0x2A");
 }
 
+/* A voice DirectSound stopped and removed without linking it to itself (the
+ * way another DirectSound version might: prev->link = 0xFFFF, own link left
+ * at 0xFFFF) is idle and must stay out, not be put back and trapped/played. */
+static void stopped_voice_removed_stays_out(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    static const uint16_t chain[3] = { 0x10, 0x2C, 0x2B };
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    vp_orphans_reset();
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_VPSGEADDR] = SGE_BASE;
+    d.regs[NV_PAPU_TVL2D] = chain[0];
+    d.regs[NV_PAPU_TVL3D] = 0xFFFF;
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d.vp.idle_trap_last = 0xFFFF;
+    for (int i = 0; i < 3; i++) {
+        voice_set_mask(&d, chain[i], NV_PAVS_VOICE_TAR_PITCH_LINK,
+                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                       i < 2 ? chain[i + 1] : 0xFFFF);
+        if (chain[i] == 0x10) {             /* the one that stays is active */
+            voice_set_mask(&d, chain[i], NV_PAVS_VOICE_PAR_STATE,
+                           NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+            voice_set_mask(&d, chain[i], NV_PAVS_VOICE_PAR_STATE,
+                           NV_PAVS_VOICE_PAR_STATE_PAUSED, 1);
+        }
+    }
+    mcpx_apu_vp_frame(&d, mixbins);                 /* the walk sees all three */
+
+    /* 0x2C and 0x2B stopped: 0x10 ends the list, they stay idle, links 0xFFFF */
+    voice_set_mask(&d, 0x10, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+    voice_set_mask(&d, 0x2C, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+    for (int f = 0; f < 6; f++)
+        mcpx_apu_vp_frame(&d, mixbins);
+    CHECK(vp_link(&d, 0x10) == 0xFFFF,
+          "stopped voice 0x2C was put back after 0x10 (link 0x%X)", vp_link(&d, 0x10));
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -528,6 +570,7 @@ int main(void)
     ssl_empty_list_passes_on();
     active_self_link_frees_the_rest();
     lost_chain_goes_back_whole();
+    stopped_voice_removed_stays_out();
 
     free(s_ram);
     if (s_failures) {
@@ -541,6 +584,7 @@ int main(void)
          "idle-voice traps take turns; "
          "a stream voice passes through an empty segment list; "
          "an active voice DirectSound took out frees the voices behind it; "
+         "a stopped voice DirectSound removed stays out; "
          "a chain cut off from its list goes back whole.");
     return 0;
 }
