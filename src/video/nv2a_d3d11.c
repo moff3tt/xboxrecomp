@@ -1057,9 +1057,12 @@ static int make_color_tex(uint32_t w, uint32_t h, UINT bind, ID3D11Texture2D **t
 /* With MSAA (s_msaa > 1) a target is drawn into a multisampled texture and
  * resolved into `tex` only when something reads it: a texture stage, the
  * present, a readback. */
+static unsigned s_rt_made, s_zb_made, s_rt_snaps;  /* since the last flip, for [HITCH] */
+
 static int rt_create(Rt *rt, uint32_t w, uint32_t h)
 {
     ID3D11Texture2D *draw;
+    s_rt_made++;
     if (!make_color_tex(w * s_sx, h * s_sy,
                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &rt->tex)
         || (s_msaa > 1 && !make_color_tex_ms(w * s_sx, h * s_sy,
@@ -1204,6 +1207,7 @@ static Zb *zb_get(uint32_t va, uint32_t w, uint32_t h)
         ID3D11Texture2D_Release(z->tex);
         memset(z, 0, sizeof *z);
     }
+    s_zb_made++;
     memset(&td, 0, sizeof td);
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
@@ -1957,6 +1961,7 @@ static int bind_stage(int st, const Nv2aTexture *t, Rt *bound, int texel_uv,
                     ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)src->copy,
                                                      (ID3D11Resource *)src->tex);
                 src->copy_seq = s_draw_seq;
+                s_rt_snaps++;
             }
             srv2d[st] = src->copy_srv;
         } else {
@@ -4712,7 +4717,12 @@ static void gpu_shot(void)
 /* RECOMP_HITCH_MS=<ms>: a flip that comes that long or more after the one
  * before prints "[HITCH]" with its length, the time and the frame, so a
  * stutter seen while playing can be found in the log (default 0, off).
- * Paced to 60 Hz a frame is 16.7 ms; loading screens hitch by design. */
+ * Paced to 60 Hz a frame is 16.7 ms; loading screens hitch by design.
+ * The line splits the gap: "work", from the last Present's return to this
+ * flip (the title and the executor), and "present", how long that Present
+ * blocked (a GPU behind, or the wait for vsync). */
+static LARGE_INTEGER s_present_end;
+
 static void hitch_note(void)
 {
     static int init;
@@ -4730,12 +4740,24 @@ static void hitch_note(void)
     QueryPerformanceCounter(&now);
     if (limit > 0.0 && last.QuadPart && !s_hitch_skip) {
         double ms = (double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart;
-        if (ms >= limit)
-            fprintf(stderr, "[HITCH] %.0f ms at %.1f s, frame %u\n", ms, run_secs(),
-                    (unsigned)s_frame);
+        if (ms >= limit) {
+            double f = 1000.0 / (double)freq.QuadPart;
+            if (s_present_end.QuadPart > last.QuadPart)
+                fprintf(stderr, "[HITCH] %.0f ms at %.1f s, frame %u, work %.1f ms,"
+                        " present %.1f ms, new targets %u, depth %u, snapshots %u\n", ms,
+                        run_secs(),
+                        (unsigned)s_frame,
+                        (double)(now.QuadPart - s_present_end.QuadPart) * f,
+                        (double)(s_present_end.QuadPart - last.QuadPart) * f,
+                        s_rt_made, s_zb_made, s_rt_snaps);
+            else
+                fprintf(stderr, "[HITCH] %.0f ms at %.1f s, frame %u\n", ms, run_secs(),
+                        (unsigned)s_frame);
+        }
     }
     last = now;
     s_hitch_skip = 0;
+    s_rt_made = s_zb_made = s_rt_snaps = 0;
 }
 
 /* RECOMP_HANG_DUMP=<seconds>: when no frame has been presented for that
@@ -4916,6 +4938,7 @@ static void be_flip(void)
     hang_note_frame();
     hitch_note();
     present();
+    QueryPerformanceCounter(&s_present_end);
     gpu_shot();
     if (s_texpack)
         hd_pump();
