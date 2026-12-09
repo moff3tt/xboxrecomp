@@ -1668,6 +1668,10 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
     } else if (addr == 0x30000 + NV_PAPU_GPRST) {
         if (is_write)
             mcpx_apu_dsp_gprst_write((uint32_t)val);
+    } else if (addr >= 0x30000 + NV_PAPU_GPXMEM &&
+               addr < 0x30000 + NV_PAPU_GPMIXBUF) {
+        if (is_write)
+            mcpx_apu_dsp_gp_xmem_write((uint32_t)(addr - 0x30000), (uint32_t)val);
     }
     /* The rest of the GP (0x30000) and EP (0x50000) regions is ignored */
 }
@@ -1684,6 +1688,9 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
         return mcpx_apu_vp_read(d, addr - 0x20000, size);
     } else if (addr < 0x20000) {
         return mcpx_apu_read(d, (hwaddr)addr, size);
+    } else if (addr >= 0x30000 + NV_PAPU_GPXMEM &&
+               addr < 0x30000 + NV_PAPU_GPMIXBUF) {
+        return mcpx_apu_dsp_gp_xmem_read((uint32_t)(addr - 0x30000));
     }
     return 0;
 }

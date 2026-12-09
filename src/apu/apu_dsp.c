@@ -190,11 +190,23 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
  * output to bins 6..9 as the GP program does. Any other program leaves it
  * off. Default off: it changes what every title using the image sounds like.
  * Pair it with RECOMP_APU_MIXDOWN_SENDS=0, where that exists, so bin 10 is
- * not also played dry. */
+ * not also played dry.
+ *
+ * GP X memory. DirectSound does not only write the effect state: before
+ * every change it reads words 0..69 of it back from the GP's X RAM, which the
+ * CPU sees at GP + 0x0000 (one 24-bit word per dword), and works from what
+ * it reads (line lengths, the flag word). With nothing there it read zeros:
+ * it turned the reverb's four feedback lines off (zero gain) and cleared the
+ * "initialised" flag, so every change restarted the reverb. With the switch
+ * on, the X RAM holds what the commands copied in, plus the words the
+ * reverb program itself changes. */
 #define GP_CMD_HEADER 0x800u       /* x:0 dest, x:1 code words, x:2 src, x:3 count */
+#define GP_XMEM_WORDS (NV_PAPU_GPMIXBUF / 4)    /* X RAM below the mix buffers */
+#define GP_STATE_X    0x80u        /* the executive copies state to X:0x80+dst */
 
 static ApuReverb *s_reverb;
 static int s_reverb_image_ok;
+static uint32_t s_gp_x[GP_XMEM_WORDS];
 
 static int mcpx_apu_reverb_on(void)
 {
@@ -236,6 +248,9 @@ static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
     }
     if (cmd & 1) {                         /* program load */
         int ok = 1;
+        /* the executive clears X:0x80..0xFFF before it copies the state */
+        for (i = GP_STATE_X; i < 0x1000 && i < GP_XMEM_WORDS; i++)
+            qatomic_set(&s_gp_x[i], 0);
         for (i = 0; i < APU_REVERB_CODE_WORDS && ok; i++) {
             const uint32_t *p =
                 gp_scratch_dword(d, 4 * (APU_REVERB_CODE_FIRST + i));
@@ -247,6 +262,14 @@ static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
                     ok ? "is the XDK effects image; I3DL2 reverb on"
                        : "not recognised; reverb stays off");
         s_reverb_image_ok = ok;
+    }
+    if ((cmd & 2) && s_reverb_image_ok) {
+        for (i = 0; i < hdr[3] && GP_STATE_X + hdr[0] + i < GP_XMEM_WORDS; i++) {
+            const uint32_t *p = gp_scratch_dword(d, hdr[2] + 4 * i);
+            if (!p)
+                break;
+            qatomic_set(&s_gp_x[GP_STATE_X + hdr[0] + i], *p & 0xFFFFFF);
+        }
     }
     if ((cmd & 2) && s_reverb_image_ok && hdr[0] < APU_REVERB_WORDS) {
         n = hdr[3];
@@ -267,6 +290,30 @@ static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
                     refl > 0.0f || rev > 0.0f ? "active" : "silent");
         }
     }
+}
+
+/* After a frame: the words the reverb program changes, into X RAM. */
+static void reverb_publish(void)
+{
+    unsigned n;
+    for (n = APU_REVERB_LIVE_FIRST; n <= APU_REVERB_LIVE_LAST; n++)
+        qatomic_set(&s_gp_x[GP_STATE_X + n], apu_reverb_word(s_reverb, n));
+}
+
+/* CPU access to GP X RAM (GP + 0x0000..0x4FFF). Only with the reverb on;
+ * otherwise reads stay 0 as before. Called from the MMIO path. */
+uint32_t mcpx_apu_dsp_gp_xmem_read(uint32_t off)
+{
+    if (!s_reverb || off / 4 >= GP_XMEM_WORDS)
+        return 0;
+    return qatomic_read(&s_gp_x[off / 4]) & 0xFFFFFF;
+}
+
+void mcpx_apu_dsp_gp_xmem_write(uint32_t off, uint32_t val)
+{
+    if (!s_reverb || off / 4 >= GP_XMEM_WORDS)
+        return;
+    qatomic_set(&s_gp_x[off / 4], val & 0xFFFFFF);
 }
 
 /* Every 10 s while the reverb is audible: its send and output levels. */
@@ -355,6 +402,7 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     apu_reverb_free(s_reverb);
     s_reverb = mcpx_apu_reverb_on() ? apu_reverb_new() : NULL;
     s_reverb_image_ok = 0;
+    memset(s_gp_x, 0, sizeof s_gp_x);
     if (s_reverb)
         fprintf(stderr, "[APU] reverb: on (RECOMP_APU_REVERB), waiting for"
                         " the GP program\n");
@@ -407,6 +455,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             mixbins[APU_REVERB_OUT_BIN + 2], mixbins[APU_REVERB_OUT_BIN + 3],
         };
         apu_reverb_frame(s_reverb, mixbins[APU_REVERB_IN_BIN], out);
+        reverb_publish();
         reverb_meter();
     }
 
