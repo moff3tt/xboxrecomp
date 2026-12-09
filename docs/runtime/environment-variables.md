@@ -257,6 +257,7 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 | `RECOMP_APU_RESAMPLER=<linear\|sinc>` | `linear` | How a voice is resampled from its pitch to the 48 kHz frame rate. `sinc`: a 16-tap Kaiser-windowed sinc (stretched for a voice pitched up, to two octaves), which keeps the source's images about 80 dB down and the top octave flat, where linear interpolation leaves a 15 kHz tone's alias 15 dB down and the tone 3.4 dB low. About ten times the multiply-adds per output; plays 31 source frames (0.7 ms) later. | `apu_vp.c` |
 | `RECOMP_APU_MIXDOWN_ALL` | on | `0` limits the mixdown. | `apu_dsp.c` |
 | `RECOMP_APU_MIXDOWN_SENDS=0` | on | Leaves the effect sends (mixbin 10, the I3DL2 reverb send, and up) out of the mixdown. While the GP is a stub, a send mixed dry plays its voice twice, on the left only. | `apu_dsp.c` |
+| `RECOMP_APU_REVERB` | off | `1`: the I3DL2 listener reverb of the XDK effects image runs on the host. It reads mixbin 10 and adds into bins 6..9, with the parameters the title sends to the GP; it switches itself on only for the program it was written from. Needs the `auto` doorbell ack. | `apu_dsp.c`, `apu_reverb.c` |
 | `RECOMP_APU_DSP_ACK` | auto | DSP doorbell acknowledgement: `auto` derives it, `0`/`off` disables, or a list of addresses. | `apu_dsp.c` |
 | `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | built-in | Device buffer count and size. | `apu_sdl2.c`, `apu_xaudio2.c` |
 
