@@ -592,6 +592,22 @@ static void fb_toggle_fullscreen(HWND h)
     fb_set_fullscreen(h, !s_full);
 }
 
+extern void xbox_InputPromptBegin(void);
+extern void xbox_InputPromptEnd(void);
+extern int  xbox_InputPromptPoll(void);
+
+static UINT_PTR s_quit_timer;
+
+/* Answers the "Quit the game?" box from the pad: A presses Yes, B No. */
+static VOID CALLBACK quit_pad_timer(HWND unused, UINT msg, UINT_PTR id, DWORD now)
+{
+    HWND box = FindWindowA("#32770", "Quit");
+    int a = xbox_InputPromptPoll();
+    (void)unused; (void)msg; (void)id; (void)now;
+    if (box && a)
+        PostMessageA(box, WM_COMMAND, a > 0 ? IDYES : IDNO, 0);
+}
+
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     /* First press only (bit 30: the key was already down), and with Alt held
@@ -646,8 +662,17 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 fb_mode_restore();
             ClipCursor(NULL);
             while (ShowCursor(TRUE) < 0) {}
-            ans = MessageBoxA(h, "Quit the game?\n\nAnything since your last save will be lost.",
+            /* The pad answers too: A yes, B no (the guest sees an idle pad
+             * meanwhile). The timer runs inside the box's modal loop. */
+            xbox_InputPromptBegin();
+            s_quit_timer = SetTimer(NULL, 0, 30, quit_pad_timer);
+            ans = MessageBoxA(h, "Quit the game?\n\nAnything since your last save will be lost.\n\n"
+                              "Controller: A = quit, B = stay.",
                               "Quit", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST);
+            if (s_quit_timer)
+                KillTimer(NULL, s_quit_timer);
+            s_quit_timer = 0;
+            xbox_InputPromptEnd();
             if (ans != IDYES) {
                 if (was_set && fb_mode_apply(h))
                     fb_cover_monitor(h);

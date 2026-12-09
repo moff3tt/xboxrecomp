@@ -158,6 +158,47 @@ static void pad_quit_combo(WORD buttons)
 }
 #endif
 
+#ifdef _WIN32
+/* While the host's "Quit the game?" box is up (fb_present.c, WM_CLOSE) the
+ * pad answers it -- A yes, B no -- and the guest sees an idle pad, so the
+ * press does not also act in the menu behind it. A button still held from
+ * the Back+Start combo is ignored until everything has been let go. */
+static volatile LONG g_prompt_block;
+static int g_prompt_armed;
+
+void xbox_InputPromptBegin(void)
+{
+    g_prompt_armed = 0;
+    InterlockedExchange(&g_prompt_block, 1);
+}
+
+void xbox_InputPromptEnd(void)
+{
+    InterlockedExchange(&g_prompt_block, 0);
+}
+
+/* 1: A (yes), -1: B (no), 0: nothing yet. Any connected pad. */
+int xbox_InputPromptPoll(void)
+{
+    WORD all = 0;
+    DWORD i;
+    for (i = 0; i < XUSER_MAX_COUNT; i++) {
+        XINPUT_STATE s;
+        if (XInputGetState(i, &s) == ERROR_SUCCESS)
+            all |= s.Gamepad.wButtons;
+    }
+    if (!g_prompt_armed) {
+        g_prompt_armed = all == 0;
+        return 0;
+    }
+    if (all & XINPUT_GAMEPAD_A)
+        return 1;
+    if (all & XINPUT_GAMEPAD_B)
+        return -1;
+    return 0;
+}
+#endif
+
 void xbox_InputInit(void)
 {
     for (DWORD i = 0; i < XBOX_MAX_CONTROLLERS; i++) {
@@ -174,6 +215,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
         return ERROR_DEVICE_NOT_CONNECTED;
+#ifdef _WIN32
+    if (dwPort == 0 && g_prompt_block) {
+        memset(pState, 0, sizeof *pState);
+        return ERROR_SUCCESS;
+    }
+#endif
 
     result = dwPort == 0 && pad_merge_on() ? merged_state(&xi_state)
                                            : XInputGetState(dwPort, &xi_state);
