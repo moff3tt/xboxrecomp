@@ -888,6 +888,9 @@ static void current_render_state(Nv2aRenderState *r)
     r->window_clip_type  = s_reg[0x02B4 / 4];        /* SET_WINDOW_CLIP_TYPE */
     r->window_clip_h     = s_reg[0x02C0 / 4];        /* SET_WINDOW_CLIP_HORIZONTAL(0) */
     r->window_clip_v     = s_reg[0x02E0 / 4];        /* SET_WINDOW_CLIP_VERTICAL(0) */
+    r->clear_rect_h      = s_gpu.clear_rect_h;
+    r->clear_rect_v      = s_gpu.clear_rect_v;
+    r->clear_rect_set    = (uint32_t)s_gpu.clear_rect_set;
 }
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);

@@ -4050,8 +4050,21 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
     unpack(argb, c);
     if (flags & 0xF0) {
         uint32_t mask = (flags >> 4) & 0xF;   /* R G B A: D3D's write-mask bits */
-        if (mask == 0xF && s->clip_x == 0 && s->clip_y == 0
-            && s->width >= rt->w && s->height >= rt->h) {
+        /* The colour clear covers SET_CLEAR_RECT when the title sent one, not
+         * the surface clip: JSRF's graffiti picker clears each cell of its
+         * work image with the clip on the whole image, and clearing all of it
+         * erased the cells drawn before. Kept inside the target. */
+        uint32_t x0 = s->clip_x, y0 = s->clip_y;
+        uint32_t x1 = s->clip_x + s->width, y1 = s->clip_y + s->height;
+        if ((rs->clear_rect_set & 3) == 3) {
+            x0 = rs->clear_rect_h & 0xFFFFu; x1 = (rs->clear_rect_h >> 16) + 1;
+            y0 = rs->clear_rect_v & 0xFFFFu; y1 = (rs->clear_rect_v >> 16) + 1;
+        }
+        if (x1 > rt->w) x1 = rt->w;
+        if (y1 > rt->h) y1 = rt->h;
+        if (x0 >= x1 || y0 >= y1) {
+            /* Nothing of the target inside the rectangle. */
+        } else if (mask == 0xF && x0 == 0 && y0 == 0 && x1 >= rt->w && y1 >= rt->h) {
             ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rt->rtv, c);
         } else {
             /* Part of the target, or some channels: a quad. */
@@ -4060,7 +4073,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
             memset(&bd, 0, sizeof bd);
             bd.RenderTarget[0].RenderTargetWriteMask = (UINT8)mask;
             misc_cb(c, 0.0f, 0.0f);
-            set_target(rt, NULL, s->clip_x, s->clip_y, s->width, s->height);
+            set_target(rt, NULL, x0, y0, x1 - x0, y1 - y0);
             ID3D11DeviceContext_RSSetState(s_ctx, s_rs[0]);
             ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(&bd), NULL, 0xFFFFFFFFu);
             ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, s_ds_off, 0);

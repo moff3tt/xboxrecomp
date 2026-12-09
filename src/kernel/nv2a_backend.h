@@ -167,6 +167,12 @@ typedef struct {
      * select draws its left panel's contents larger than the panel and
      * leaves the window clip to trim them. */
     uint32_t window_clip_type, window_clip_h, window_clip_v;
+    /* SET_CLEAR_RECT_HORIZONTAL / _VERTICAL, raw (min in bits 0-15, max
+     * inclusive in bits 16-31, surface pixels), and which of the two have
+     * been sent: bit 0 horizontal, bit 1 vertical. A colour clear covers
+     * this rectangle only: JSRF's graffiti picker clears each cell of its
+     * 1024x1024 work image just before drawing into it. */
+    uint32_t clear_rect_h, clear_rect_v, clear_rect_set;
 } Nv2aRenderState;
 
 /* A vertex-program batch handed over untransformed, for a back end that runs
