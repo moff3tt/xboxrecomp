@@ -24,6 +24,7 @@
 
 #include "apu_state.h"
 #include "apu_reverb.h"
+#include "../kernel/xbox_memory_layout.h"   /* the GP window in guest memory */
 #include "fpconv.h"
 
 #include <math.h>
@@ -194,19 +195,36 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
  *
  * GP X memory. DirectSound does not only write the effect state: before
  * every change it reads words 0..69 of it back from the GP's X RAM, which the
- * CPU sees at GP + 0x0000 (one 24-bit word per dword), and works from what
- * it reads (line lengths, the flag word). With nothing there it read zeros:
- * it turned the reverb's four feedback lines off (zero gain) and cleared the
- * "initialised" flag, so every change restarted the reverb. With the switch
- * on, the X RAM holds what the commands copied in, plus the words the
- * reverb program itself changes. */
+ * CPU sees at 0xFE830000 (one 24-bit word per dword), and works from what it
+ * reads (line lengths, the flag word). That window is plain guest memory, not
+ * trapped (see xbox_memory_layout.c), and nothing wrote it, so DirectSound
+ * read zeros: it turned the reverb's four feedback lines off (zero gain) and
+ * cleared the "initialised" flag, so every change restarted the reverb. With
+ * the switch on, the GP program's own writes land there too: the cleared
+ * state on a program load, the words each command copies, and the words the
+ * reverb changes as it runs. */
 #define GP_CMD_HEADER 0x800u       /* x:0 dest, x:1 code words, x:2 src, x:3 count */
+#define GP_XMEM_VA    0xFE830000u  /* GP X RAM as the CPU sees it */
 #define GP_XMEM_WORDS (NV_PAPU_GPMIXBUF / 4)    /* X RAM below the mix buffers */
 #define GP_STATE_X    0x80u        /* the executive copies state to X:0x80+dst */
 
 static ApuReverb *s_reverb;
 static int s_reverb_image_ok;
-static uint32_t s_gp_x[GP_XMEM_WORDS];
+
+/* GP X RAM in guest memory; NULL before the memory layout exists. */
+static uint32_t *gp_xmem(void)
+{
+    if (!xbox_GetMemoryBase())
+        return NULL;
+    return (uint32_t *)((char *)xbox_GetMemoryOffset() + GP_XMEM_VA);
+}
+
+static void gp_xmem_set(uint32_t x, uint32_t val)
+{
+    uint32_t *m = gp_xmem();
+    if (m && x < GP_XMEM_WORDS)
+        qatomic_set(&m[x], val & 0xFFFFFF);
+}
 
 static int mcpx_apu_reverb_on(void)
 {
@@ -249,8 +267,8 @@ static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
     if (cmd & 1) {                         /* program load */
         int ok = 1;
         /* the executive clears X:0x80..0xFFF before it copies the state */
-        for (i = GP_STATE_X; i < 0x1000 && i < GP_XMEM_WORDS; i++)
-            qatomic_set(&s_gp_x[i], 0);
+        for (i = GP_STATE_X; i < 0x1000; i++)
+            gp_xmem_set(i, 0);
         for (i = 0; i < APU_REVERB_CODE_WORDS && ok; i++) {
             const uint32_t *p =
                 gp_scratch_dword(d, 4 * (APU_REVERB_CODE_FIRST + i));
@@ -268,7 +286,7 @@ static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
             const uint32_t *p = gp_scratch_dword(d, hdr[2] + 4 * i);
             if (!p)
                 break;
-            qatomic_set(&s_gp_x[GP_STATE_X + hdr[0] + i], *p & 0xFFFFFF);
+            gp_xmem_set(GP_STATE_X + hdr[0] + i, *p);
         }
     }
     if ((cmd & 2) && s_reverb_image_ok && hdr[0] < APU_REVERB_WORDS) {
@@ -299,23 +317,7 @@ static void reverb_publish(void)
 {
     unsigned n;
     for (n = APU_REVERB_LIVE_FIRST; n <= APU_REVERB_LIVE_LAST; n++)
-        qatomic_set(&s_gp_x[GP_STATE_X + n], apu_reverb_word(s_reverb, n));
-}
-
-/* CPU access to GP X RAM (GP + 0x0000..0x4FFF). Only with the reverb on;
- * otherwise reads stay 0 as before. Called from the MMIO path. */
-uint32_t mcpx_apu_dsp_gp_xmem_read(uint32_t off)
-{
-    if (!s_reverb || off / 4 >= GP_XMEM_WORDS)
-        return 0;
-    return qatomic_read(&s_gp_x[off / 4]) & 0xFFFFFF;
-}
-
-void mcpx_apu_dsp_gp_xmem_write(uint32_t off, uint32_t val)
-{
-    if (!s_reverb || off / 4 >= GP_XMEM_WORDS)
-        return;
-    qatomic_set(&s_gp_x[off / 4], val & 0xFFFFFF);
+        gp_xmem_set(GP_STATE_X + n, apu_reverb_word(s_reverb, n));
 }
 
 /* Every 10 s while the reverb is audible: its send and output levels. */
@@ -404,7 +406,6 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     apu_reverb_free(s_reverb);
     s_reverb = mcpx_apu_reverb_on() ? apu_reverb_new() : NULL;
     s_reverb_image_ok = 0;
-    memset(s_gp_x, 0, sizeof s_gp_x);
     if (s_reverb)
         fprintf(stderr, "[APU] reverb: on (RECOMP_APU_REVERB), waiting for"
                         " the GP program\n");
